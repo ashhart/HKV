@@ -42,6 +42,7 @@ include = ["horizonkv*", "palimpsest*"]
 exclude = ["tests*", "scripts*", "reports*", "runs*", "data*"]
 
 [tool.setuptools.package-data]
+"horizonkv" = ["csrc/*.cu"]
 "horizonkv.sitehook" = ["*.py"]
 
 [tool.pytest.ini_options]

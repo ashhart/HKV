@@ -40,3 +40,6 @@ data/
 .env.*
 *.pem
 *.key
+
+# Generated HIP sources from PyTorch ROCm cpp_extension hipify
+horizonkv/csrc/*.hip
