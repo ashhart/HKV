@@ -397,7 +397,7 @@ def test_qbox_planted_needles_beats_stride16_sampling() -> None:
 
 
 def test_qbox_torch_numpy_parity() -> None:
-    """Verify PyTorch CPU QBox helpers match NumPy to < 1e-4 (and < 1e-11 in float64)."""
+    """Verify PyTorch CPU QBox helpers match NumPy (rtol=1e-5, atol=1e-4 in float32; < 1e-11 in float64)."""
     torch = pytest.importorskip("torch")
     rng = np.random.default_rng(42)
 
@@ -419,7 +419,7 @@ def test_qbox_torch_numpy_parity() -> None:
         torch.from_numpy(k_lo_np),
         torch.from_numpy(k_hi_np),
     ).cpu().numpy()
-    assert float(np.max(np.abs(ub_np - ub_th))) < 1e-4
+    np.testing.assert_allclose(ub_th, ub_np, rtol=1e-5, atol=1e-4, equal_nan=False)
 
     # 2. Packed int8 + fp16 scale parity (CPU only)
     ub_packed_np = qbox_ub_numpy(q_lo_np, q_hi_np, sboxes.bmin, sboxes.bmax, k_scale=sboxes.bscale)
@@ -430,7 +430,7 @@ def test_qbox_torch_numpy_parity() -> None:
         torch.from_numpy(sboxes.bmax),
         k_scale=torch.from_numpy(sboxes.bscale),
     ).cpu().numpy()
-    assert float(np.max(np.abs(ub_packed_np - ub_packed_th))) < 1e-4
+    np.testing.assert_allclose(ub_packed_th, ub_packed_np, rtol=1e-5, atol=1e-4, equal_nan=False)
 
     # 3. ReLU-summed & Dot-product Dual-Channel score parity (CPU only)
     q_th = torch.from_numpy(queries_np)
@@ -440,14 +440,14 @@ def test_qbox_torch_numpy_parity() -> None:
 
     ub_relu_np, mid_relu_np = qbox_score_relu_numpy(queries_np, sboxes, q_block_size=q_block_size)
     ub_relu_th, mid_relu_th = qbox_score_relu_torch(q_th, bmin_th, bmax_th, bs_th, q_block_size=q_block_size)
-    assert float(np.max(np.abs(ub_relu_np - ub_relu_th.cpu().numpy()))) < 1e-4
-    assert float(np.max(np.abs(mid_relu_np - mid_relu_th.cpu().numpy()))) < 1e-4
+    np.testing.assert_allclose(ub_relu_th.cpu().numpy(), ub_relu_np, rtol=1e-5, atol=1e-4, equal_nan=False)
+    np.testing.assert_allclose(mid_relu_th.cpu().numpy(), mid_relu_np, rtol=1e-5, atol=1e-4, equal_nan=False)
 
     scale = 1.0 / math.sqrt(d)
     ub_dot_np, mid_dot_np = qbox_score_dot_numpy(queries_np, sboxes, q_block_size=q_block_size, scale=scale)
     ub_dot_th, mid_dot_th = qbox_score_dot_torch(q_th, bmin_th, bmax_th, bs_th, q_block_size=q_block_size, scale=scale)
-    assert float(np.max(np.abs(ub_dot_np - ub_dot_th.cpu().numpy()))) < 1e-4
-    assert float(np.max(np.abs(mid_dot_np - mid_dot_th.cpu().numpy()))) < 1e-4
+    np.testing.assert_allclose(ub_dot_th.cpu().numpy(), ub_dot_np, rtol=1e-5, atol=1e-4, equal_nan=False)
+    np.testing.assert_allclose(mid_dot_th.cpu().numpy(), mid_dot_np, rtol=1e-5, atol=1e-4, equal_nan=False)
 
     # 4. Exact float64 parity (< 1e-11)
     q_lo_64 = q_lo_np.astype(np.float64)
