@@ -273,6 +273,21 @@ def verify_all(repo_root: Path) -> list[str]:
         check(f"{cr['pcie_reduction_vs_full_reload_x']:.1f}×" in readme, f"README missing ROCm MLA PCIe reduction {cr['pcie_reduction_vs_full_reload_x']:.1f}×")
         check(f"{cr['selected_payload_kib_per_layer']:.2f} KiB/layer" in readme, f"README missing ROCm MLA selected KV {cr['selected_payload_kib_per_layer']:.2f} KiB/layer")
 
+    # 13. PyTorch GPU 60-layer 610K MLA receipt check (required whenever cited in README)
+    rocm_60l_name = "phase9_torch_mla_610k_60l_rocm_receipt.json"
+    if rocm_60l_name in readme:
+        rm60 = _load(reports, rocm_60l_name)
+        pf60 = rm60["prefill"]
+        cr60 = rm60["cold_resume"]
+        check(cr60["device"] == "cuda", f"ROCm 60L MLA receipt device != 'cuda': {cr60['device']!r}")
+        check(int(cr60["tokens"]) == 610000, f"ROCm 60L MLA receipt tokens != 610000: {cr60['tokens']}")
+        check(int(cr60["layers"]) == 60, f"ROCm 60L MLA receipt layers != 60: {cr60['layers']}")
+        check(int(cr60["host_ram_bytes"]) == 0, f"ROCm 60L MLA receipt host_ram_bytes != 0: {cr60['host_ram_bytes']}")
+        check(cr60["needle_hits"] == "480/480", f"ROCm 60L MLA receipt needle_hits != 480/480: {cr60['needle_hits']!r}")
+        check(f"{cr60['gpu_kv_vram_mib']:.3f} MiB" in readme, f"README missing ROCm 60L gpu_kv_vram_mib {cr60['gpu_kv_vram_mib']:.3f} MiB")
+        check(f"{pf60['prefill_tok_per_sec']:,.1f} tok/s" in readme, f"README missing ROCm 60L prefill {pf60['prefill_tok_per_sec']:,.1f} tok/s")
+        check(f"{cr60['pcie_total_h2d_mib_all_layers']:.4f} MiB" in readme, f"README missing ROCm 60L H2D {cr60['pcie_total_h2d_mib_all_layers']:.4f} MiB")
+
     return errors
 
 
