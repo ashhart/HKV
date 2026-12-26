@@ -238,6 +238,41 @@ def verify_all(repo_root: Path) -> list[str]:
     for cite in ("Quest", "ArkVale", "OasisKV", "BasinKV", "oMLX", "LMCache", "FlexGen", "ShadowKV"):
         check(cite in readme, f"README Prior Art missing required citation: {cite}")
 
+    # 12. PyTorch GPU (ROCm/CUDA) 610K MLA receipt check (required whenever cited in README)
+    rocm_mla_name = "phase9_torch_mla_610k_rocm_receipt.json"
+    if rocm_mla_name in readme:
+        rm = _load(reports, rocm_mla_name)
+        prov = rm.get("provenance", {})
+        pf = rm["prefill"]
+        cr = rm["cold_resume"]
+        check(cr["device"] == "cuda", f"ROCm MLA receipt device != 'cuda': {cr['device']!r}")
+        check(int(cr["tokens"]) == 610000, f"ROCm MLA receipt tokens != 610000: {cr['tokens']}")
+        check(int(cr["layers"]) == 1, f"ROCm MLA receipt layers != 1: {cr['layers']}")
+        check(bool(prov.get("torch_hip")), "ROCm MLA receipt missing provenance.torch_hip")
+        check(bool(prov.get("gpu_name")), "ROCm MLA receipt missing provenance.gpu_name")
+        check(bool(prov.get("torch_version")), "ROCm MLA receipt missing provenance.torch_version")
+        check(bool(prov.get("gpu_arch")), "ROCm MLA receipt missing provenance.gpu_arch")
+        check(str(prov.get("torch_hip")) in readme, f"README missing ROCm torch_hip {prov.get('torch_hip')!r}")
+        check(str(prov.get("gpu_name")) in readme, f"README missing ROCm gpu_name {prov.get('gpu_name')!r}")
+        check(str(prov.get("torch_version")) in readme, f"README missing ROCm torch_version {prov.get('torch_version')!r}")
+        check(str(prov.get("gpu_arch")) in readme, f"README missing ROCm gpu_arch {prov.get('gpu_arch')!r}")
+        calc_pf_tps = float(cr["tokens"]) / float(pf["prefill_sec"])
+        check(
+            abs(calc_pf_tps - float(pf["prefill_tok_per_sec"])) <= 1.0,
+            f"ROCm MLA prefill_tok_per_sec ({pf['prefill_tok_per_sec']}) disagrees with tokens/sec ({calc_pf_tps:.1f})",
+        )
+        check(cr["needle_hits"] == "8/8", f"ROCm MLA receipt needle_hits != 8/8: {cr['needle_hits']!r}")
+        check(cr["cross_block_span_hits"] == "8/8", f"ROCm MLA receipt span_hits != 8/8: {cr['cross_block_span_hits']!r}")
+        check(int(cr["host_ram_bytes"]) == 0, f"ROCm MLA receipt host_ram_bytes != 0: {cr['host_ram_bytes']}")
+        check(f"{pf['prefill_tok_per_sec']:,.1f} tok/s" in readme, f"README missing ROCm MLA prefill {pf['prefill_tok_per_sec']:,.1f} tok/s")
+        check(f"{cr['gpu_kv_vram_mib']:.3f} MiB" in readme, f"README missing ROCm MLA gpu_kv_vram_mib {cr['gpu_kv_vram_mib']:.3f} MiB")
+        check(f"{cr['gpu_kv_compression_x']:.2f}×" in readme, f"README missing ROCm MLA compression {cr['gpu_kv_compression_x']:.2f}×")
+        check(f"{cr['resume_open_ms']:.2f} ms" in readme, f"README missing ROCm MLA resume_open_ms {cr['resume_open_ms']:.2f} ms")
+        check(f"{cr['cold_first_query_ms']:,.2f} ms" in readme, f"README missing ROCm MLA cold_first_query_ms {cr['cold_first_query_ms']:,.2f} ms")
+        check(f"{cr['pcie_total_h2d_mib_all_layers']:.4f} MiB" in readme, f"README missing ROCm MLA PCIe H2D {cr['pcie_total_h2d_mib_all_layers']:.4f} MiB")
+        check(f"{cr['pcie_reduction_vs_full_reload_x']:.1f}×" in readme, f"README missing ROCm MLA PCIe reduction {cr['pcie_reduction_vs_full_reload_x']:.1f}×")
+        check(f"{cr['selected_payload_kib_per_layer']:.2f} KiB/layer" in readme, f"README missing ROCm MLA selected KV {cr['selected_payload_kib_per_layer']:.2f} KiB/layer")
+
     return errors
 
 

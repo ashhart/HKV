@@ -903,11 +903,23 @@ def main() -> None:
                 if fp.exists():
                     src_hashes[rel] = _hl.sha256(fp.read_bytes()).hexdigest()[:16]
             args.out.parent.mkdir(parents=True, exist_ok=True)
+            hw_prov: dict[str, Any] = {
+                "torch_version": torch.__version__,
+                "torch_cuda": getattr(torch.version, "cuda", None),
+                "torch_hip": getattr(torch.version, "hip", None),
+            }
+            if device.type == "cuda" and torch.cuda.is_available():
+                props = torch.cuda.get_device_properties(device)
+                hw_prov["gpu_name"] = props.name
+                gcn_arch = getattr(props, "gcnArchName", None)
+                if gcn_arch:
+                    hw_prov["gpu_arch"] = gcn_arch
             receipt = {
                 "provenance": {
                     "timestamp_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
                     "source_sha256": src_hashes,
                     "argv": list(sys.argv),
+                    **hw_prov,
                     "methodology_note": (
                         "Synthetic absorbed-MLA lookup microbenchmark: isotropic N(0,1) background latents, "
                         "1.4x RMSNorm needles (~33.6 sigma SNR), zero Transformer layer compute."
