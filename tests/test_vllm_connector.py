@@ -582,12 +582,6 @@ def test_4_full_restore_scatter_vllm_paged_kv_parity(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="Windows cannot unlink/rename directories containing open files "
-    "(no POSIX open-file unlink semantics); evict-while-open needs platform "
-    "adaptation (deferred cleanup) to pass on Windows.",
-)
 def test_5_multi_session_isolation_and_evict_session_zero_stray_files(tmp_path: Path):
     """Verify two concurrent sessions remain strictly isolated on NVMe and in `registry.json`,
     and `evict_session` cleanly removes all files with zero stray leftovers."""
@@ -1520,11 +1514,6 @@ def test_11_batched_multi_request_save_slot_mapping_isolation(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="Windows cannot unlink directories containing open files; "
-    "evict-while-open superseded-dir cleanup needs platform adaptation.",
-)
 def test_12_crash_safe_atomic_resave_preserves_live_reader_and_flock(tmp_path: Path):
     """Re-saving the exact same prefix hash MUST stage into a brand-new UUID directory,
     never O_TRUNC or unlink an open live reader's files, atomically swap registry.json
