@@ -97,9 +97,10 @@ def _wrap_load_fn(orig_fn: Any) -> Any:
         quiet = _env_flag("HKV_QUIET")
         enc_requested = _env_flag("HKV_ENCRYPT_L4") or bool(os.environ.get("HKV_L4_KEY_ENV", "").strip())
         try:
-            from horizonkv.attach import attach
-
+            # Validate env/key first: attach imports mlx, and a missing-mlx
+            # ImportError must not mask the fail-closed key error below.
             attach_kwargs = _parse_attach_kwargs()
+            from horizonkv.attach import attach
             if isinstance(result, tuple) and len(result) >= 1:
                 model = result[0]
                 if not hasattr(model, "_horizonkv_info"):
