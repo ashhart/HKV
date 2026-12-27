@@ -59,7 +59,14 @@ def test_flash_decode_int8_cpu_fallback(n_q: int, n_kv: int, n_active: int, head
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA/ROCm GPU available")
 @pytest.mark.parametrize(
     "n_q,n_kv,n_active,split_k",
-    [(32, 8, 1024, 8), (32, 8, 9, 8), (8, 8, 0, 8), (16, 4, 137, 8)],
+    [
+        (32, 8, 1024, 8),
+        (32, 8, 9, 8),
+        (8, 8, 0, 8),
+        (16, 4, 137, 8),
+        (8, 2, 4096, 8),
+        (32, 4, 4097, 8),
+    ],
 )
 def test_flash_decode_int8_gpu_native_matches_fp64(
     n_q: int, n_kv: int, n_active: int, split_k: int
