@@ -90,6 +90,7 @@ __all__ = [
     "qbox_score_dot_numpy",
     "qbox_score_mla_numpy",
     "select_candidate_sboxes_chunk",
+    "select_candidate_mla_sboxes_chunk",
     "build_query_boxes_torch",
     "qbox_ub_torch",
     "qbox_mid_torch",
@@ -856,6 +857,98 @@ def select_candidate_sboxes_chunk(
         parts.append(_rank_interleaved_topk(mid_sc, k_m))
     if local_sboxes > 0:
         anchor = n_valid if current_sbox is None else min(n_valid, int(current_sbox))
+        loc_lo = max(0, anchor - int(local_sboxes))
+        if loc_lo < n_valid:
+            parts.append(np.arange(loc_lo, n_valid, dtype=np.int32))
+
+    if not parts:
+        return np.empty((0,), dtype=np.int32)
+    return np.unique(np.concatenate(parts)).astype(np.int32, copy=False)
+
+
+def select_candidate_mla_sboxes_chunk(
+    q_nope_abs: np.ndarray,
+    q_pe: np.ndarray,
+    c_sboxes: PackedKeySBoxes,
+    pe_sboxes: PackedKeySBoxes,
+    *,
+    top_sboxes: int = 128,
+    q_block_size: int = 32,
+    ub_frac: float = 0.5,
+    sink_sboxes: int = 8,
+    local_sboxes: int = 4,
+    current_sbox: Optional[int] = None,
+    max_sbox_exclusive: Optional[int] = None,
+    scale: float = 1.0,
+) -> np.ndarray:
+    """Non-causal chunk-union selector for absorbed-MLA ``(c_KV, k_pe)`` super-boxes.
+
+    Mirrors ``select_candidate_sboxes_chunk`` using ``qbox_score_mla_numpy`` so
+    multi-token absorbed-MLA prefill chunks (``S > 1``) cover 100% of query
+    tokens without stride-sampling blind spots. Returns a sorted 1D ``int32``
+    array of unique candidate super-box indices.
+    """
+    if c_sboxes.n_sboxes != pe_sboxes.n_sboxes:
+        raise ValueError(
+            f"c_sboxes.n_sboxes ({c_sboxes.n_sboxes}) != pe_sboxes.n_sboxes ({pe_sboxes.n_sboxes})"
+        )
+    if c_sboxes.sbox_size != pe_sboxes.sbox_size:
+        raise ValueError(
+            f"c_sboxes.sbox_size ({c_sboxes.sbox_size}) != pe_sboxes.sbox_size ({pe_sboxes.sbox_size})"
+        )
+    if c_sboxes.n_keys != pe_sboxes.n_keys:
+        raise ValueError(
+            f"c_sboxes.n_keys ({c_sboxes.n_keys}) != pe_sboxes.n_keys ({pe_sboxes.n_keys})"
+        )
+    if not math.isfinite(float(scale)) or float(scale) < 0.0:
+        raise ValueError(f"scale must be finite and nonnegative, got {scale!r}")
+    if q_nope_abs.ndim not in (2, 3) or q_pe.ndim not in (2, 3):
+        raise ValueError(
+            f"q_nope_abs and q_pe must be 2D (S, D) or 3D (H, S, D); "
+            f"got ndim={q_nope_abs.ndim} and {q_pe.ndim}"
+        )
+    h_nope = 1 if q_nope_abs.ndim == 2 else q_nope_abs.shape[0]
+    h_pe = 1 if q_pe.ndim == 2 else q_pe.shape[0]
+    if h_nope != h_pe:
+        raise ValueError(f"q_nope_abs heads ({h_nope}) != q_pe heads ({h_pe})")
+    if q_nope_abs.shape[-2] != q_pe.shape[-2]:
+        raise ValueError(
+            f"q_nope_abs seq len ({q_nope_abs.shape[-2]}) != q_pe seq len ({q_pe.shape[-2]})"
+        )
+    n_sb = c_sboxes.n_sboxes
+    n_valid = n_sb if max_sbox_exclusive is None else max(0, min(n_sb, int(max_sbox_exclusive)))
+    if n_valid == 0:
+        return np.empty((0,), dtype=np.int32)
+
+    c_view: Union[PackedKeySBoxes, Tuple[np.ndarray, np.ndarray, np.ndarray]] = (
+        (c_sboxes.bmin[:n_valid], c_sboxes.bmax[:n_valid], c_sboxes.bscale[:n_valid])
+        if n_valid < n_sb
+        else c_sboxes
+    )
+    pe_view: Union[PackedKeySBoxes, Tuple[np.ndarray, np.ndarray, np.ndarray]] = (
+        (pe_sboxes.bmin[:n_valid], pe_sboxes.bmax[:n_valid], pe_sboxes.bscale[:n_valid])
+        if n_valid < n_sb
+        else pe_sboxes
+    )
+
+    ub_sc, mid_sc = qbox_score_mla_numpy(
+        q_nope_abs, q_pe, c_view, pe_view, q_block_size=q_block_size, scale=scale
+    )
+
+    k_tot = max(0, min(int(top_sboxes), n_valid))
+    frac = min(1.0, max(0.0, float(ub_frac)))
+    k_u = int(round(k_tot * frac))
+    k_m = k_tot - k_u
+
+    parts = []
+    if sink_sboxes > 0:
+        parts.append(np.arange(0, min(int(sink_sboxes), n_valid), dtype=np.int32))
+    if k_u > 0:
+        parts.append(_rank_interleaved_topk(ub_sc, k_u))
+    if k_m > 0:
+        parts.append(_rank_interleaved_topk(mid_sc, k_m))
+    if local_sboxes > 0:
+        anchor = n_valid if current_sbox is None else max(0, min(n_valid, int(current_sbox)))
         loc_lo = max(0, anchor - int(local_sboxes))
         if loc_lo < n_valid:
             parts.append(np.arange(loc_lo, n_valid, dtype=np.int32))

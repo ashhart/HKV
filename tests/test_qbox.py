@@ -40,6 +40,7 @@ from horizonkv.qbox import (
     qbox_ub_exact_corners,
     qbox_ub_numpy,
     qbox_ub_torch,
+    select_candidate_mla_sboxes_chunk,
     select_candidate_sboxes_chunk,
 )
 
@@ -696,3 +697,61 @@ def test_qbox_higham_norm_underflow_overflow_and_validation() -> None:
     ).cpu().numpy()
     exact_th = (torch.from_numpy(q_tiny) @ torch.from_numpy(k_raw).T).cpu().numpy()
     assert int(np.sum(exact_th > ub_th)) == 0
+
+
+def test_select_candidate_mla_sboxes_chunk_recalls_non_strided_needle() -> None:
+    rng = np.random.default_rng(2026)
+    h, s, n_k, d_c, d_pe = 4, 64, 2_048, 64, 16
+    sbox_size = 16
+    c_keys = rng.normal(0.0, 0.5, size=(n_k, d_c)).astype(np.float32)
+    pe_keys = rng.normal(0.0, 0.5, size=(n_k, d_pe)).astype(np.float32)
+    q_nope = rng.normal(0.0, 0.5, size=(h, s, d_c)).astype(np.float32)
+    q_pe = rng.normal(0.0, 0.5, size=(h, s, d_pe)).astype(np.float32)
+
+    # Plant a modest-norm key at block 77 matched by a non-strided query at t=23
+    needle_block = 77
+    needle_tok = needle_block * sbox_size + 11
+    sig_c = rng.normal(0.0, 1.0, size=(d_c,)).astype(np.float32)
+    sig_pe = rng.normal(0.0, 1.0, size=(d_pe,)).astype(np.float32)
+    c_keys[needle_tok] = sig_c * 0.6
+    pe_keys[needle_tok] = sig_pe * 0.6
+    q_nope[0, 23] = sig_c * 3.0
+    q_pe[0, 23] = sig_pe * 3.0
+
+    c_sb = pack_key_sboxes(c_keys, sbox_size=sbox_size)
+    pe_sb = pack_key_sboxes(pe_keys, sbox_size=sbox_size)
+
+    # Full chunk selection recalls block 77
+    sel = select_candidate_mla_sboxes_chunk(
+        q_nope,
+        q_pe,
+        c_sb,
+        pe_sb,
+        top_sboxes=16,
+        q_block_size=16,
+        sink_sboxes=2,
+        local_sboxes=2,
+    )
+    assert sel.dtype == np.int32
+    assert needle_block in set(sel.tolist())
+
+    # Stride-16 negative control omits t=23 and misses block 77
+    sel_strided = select_candidate_mla_sboxes_chunk(
+        q_nope[:, ::16],
+        q_pe[:, ::16],
+        c_sb,
+        pe_sb,
+        top_sboxes=16,
+        q_block_size=1,
+        sink_sboxes=2,
+        local_sboxes=2,
+    )
+    assert needle_block not in set(sel_strided.tolist())
+
+    # Edge cases: empty valid range and mismatched layout
+    empty = select_candidate_mla_sboxes_chunk(q_nope, q_pe, c_sb, pe_sb, max_sbox_exclusive=0)
+    assert empty.size == 0
+    pe_sb_mismatch = pack_key_sboxes(pe_keys[:30], sbox_size=15)
+    c_sb_mismatch = pack_key_sboxes(c_keys[:30], sbox_size=16)
+    with pytest.raises(ValueError):
+        select_candidate_mla_sboxes_chunk(q_nope, q_pe, c_sb_mismatch, pe_sb_mismatch)
