@@ -109,7 +109,7 @@ Receipts: [`reports/phase8_qwen4_35b_stock_1m_receipt.json`](reports/phase8_qwen
 | **Sustained 256-tok decode (`ri=32`, 80 refreshes)** | `36.4 tok/s` *(ri=1)* | `56.5 tok/s` (`p99=81.9ms`) | **`82.98 tok/s`** (**`p99=15.60ms`**) | **`2.28×` Stock**; `5.32×` lower p99 vs sync (`82.96ms`) |
 | **Sustained 256-tok decode (`ri=16`, 160 refreshes)** | `36.4 tok/s` *(ri=1)* | `51.1 tok/s` (`p99=80.9ms`) | **`80.27 tok/s`** (**`p99=15.71ms`**) | `5.37×` lower p99 vs sync (`84.43ms`); `160/160` hits |
 | **Sustained 64-tok decode (`ri=1`, matched cadence)** | **`36.4 tok/s`** | `12.7 tok/s` | *(see `v0.2.1`)* | Every-step NVMe refresh remains slower than GPU `QSAIndexer` |
-| **Self-contained 1M session save / open / TTFT** | `31m 45s` re-prefill | `5.81 s` / `17.0 ms` / `623.4 ms` | **`8.81 s` / `14.94 ms` / `859.1 ms`** | `874.1 ms` cold open+token (`hit=True`, `30.7%` depth) |
+| **Self-contained 1M session save / open / TTFT** | ≈`31m 32s` re-prefill (derived) | `5.81 s` / `17.0 ms` / `623.4 ms` | **`8.81 s` / `14.94 ms` / `859.1 ms`** | `874.1 ms` cold open+token (`hit=True`, `30.7%` depth) |
 
 #### 1M Decode Tail-Latency Ablation (`async_prefetch_decode_ab`, same 1M snapshot, 256 tokens each)
 
@@ -178,7 +178,7 @@ Receipt: [`reports/phase9_deepseek_mla_receipt.json`](reports/phase9_deepseek_ml
 | Mode (`DeepSeek-Coder-V2-Lite-4bit`) | Context / Mode | Peak GPU RAM | Hot GPU KV | `L4` NVMe | Prefill (`tok/s`) | Decode (`tok/s`) | Recall |
 |---|---|---:|---:|---:|---:|---:|---:|
 | Stock MLX MLA | `64K, B=1` | `29.70 GiB` | `17,280.0 MiB` | `0.0 MiB` | `755.3` | `25.9` | `3/8` (`6/8` @ 16K) |
-| HorizonKV MLA (streaming `O(1)` prefill, drifts) | `64K, B=1` | `8.49 GiB` | `15.71 MiB` *(hot)* | `1,098.5 MiB` | `3,707.0` | `28.3` | *(drifts; 2/8 @ 16K)* |
+| HorizonKV MLA (streaming `O(1)` prefill, drifts) | `64K, B=1` | `8.49 GiB` | `15.71 MiB` *(hot)* | `1,098.5 MiB` | `3,707.0` | `28.3` | *(drifts; streaming recall not reported in receipt)* |
 | **HorizonKV MLA (layerwise Flash `L4` recall)** | **`64K, B=1`** | **`14.90 GiB`** | `15.71 MiB` *(hot)* | `1,098.5 MiB` | **`486.7`** (`0.64×`) | n/a | **`3/8`** (**`7/8`** @ 16K) |
 | Stock MLX MLA | `128K, B=1` | `50.73 GiB` | `34,560.0 MiB` | `0.0 MiB` | `367.3` | `14.3` | n/a |
 | HorizonKV MLA (streaming `O(1)` prefill) | `128K, B=1` | `8.49 GiB` | `15.71 MiB` *(hot)* | `2,205.9 MiB` | `3,383.4` | `26.0` | n/a |
