@@ -45,13 +45,11 @@ latent stream `(c_KV: [kv_lora_rank], k_pe: [qk_rope_head_dim])` per layer:
 from __future__ import annotations
 
 import concurrent.futures
-import fcntl
 import hashlib
 import inspect
 import io
 import json
 import os
-import resource
 import shutil
 import sys
 import tempfile
@@ -75,10 +73,18 @@ __all__ = [
     "wrap_hf_deepseek_mla",
 ]
 
-_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
-_HAS_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
 _IS_DARWIN = sys.platform == "darwin"
 _IS_LINUX = sys.platform.startswith("linux")
+if _IS_DARWIN:
+    import fcntl  # noqa: F401  (macOS F_NOCACHE hint)
+else:
+    fcntl = None
+if _IS_DARWIN or _IS_LINUX:
+    import resource  # noqa: F401  (POSIX RLIMIT_NOFILE bump)
+else:
+    resource = None
+_F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48) if fcntl is not None else 48
+_HAS_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
 _NOFILE_BUMPED = False
 _NVME_POOL: Optional[concurrent.futures.ThreadPoolExecutor] = None
 _NVME_POOL_LOCK = threading.Lock()
@@ -88,6 +94,23 @@ _LINUX_SYNC_INTERVAL_BYTES = 16 * 1024 * 1024  # periodic fdatasync+DONTNEED thr
 _FP16_MIN_POS = np.nextafter(np.float16(0.0), np.float16(1.0))  # 2^-24, exact normal float32
 _FP16_MIN_POS_F = float(_FP16_MIN_POS)
 _FP16_MAX_F = float(np.finfo(np.float16).max)
+# Windows: os.open defaults to text mode, which truncates reads at 0x1A (Ctrl-Z).
+# KV/NVMe payloads are raw binary, so every open must carry O_BINARY there.
+_O_BIN = getattr(os, "O_BINARY", 0)
+# Windows: os.dup() shares the file offset with the original fd, so concurrent
+# dup+lseek+read/write from the NVMe thread pool races on that shared offset and
+# silently reads/writes the wrong region. POSIX pread/pwrite are offset-atomic,
+# but Windows has no pread/pwrite; emulate them with an independent open per call
+# (correctness first; NVMe open is cheap). Track fd -> path for that.
+_FD_PATHS: dict[int, str] = {}
+
+
+def _open_tracked(path: str | Path, flags: int, mode: int = 0o600) -> int:
+    """os.open wrapper that records fd -> path so Windows pread/pwrite emulation
+    can reopen an independent handle per call (os.dup shares the file offset)."""
+    fd = os.open(str(path), flags | _O_BIN, mode)
+    _FD_PATHS[fd] = str(path)
+    return fd
 
 _DTYPE_TO_NAME: dict[torch.dtype, str] = {
     torch.float16: "float16",
@@ -158,10 +181,11 @@ def _ensure_nofile(min_limit: int = 4096) -> None:
     if _NOFILE_BUMPED:
         return
     try:
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        target = min(max(soft, min_limit), hard if hard != resource.RLIM_INFINITY else min_limit)
-        if target > soft:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        if resource is not None:
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            target = min(max(soft, min_limit), hard if hard != resource.RLIM_INFINITY else min_limit)
+            if target > soft:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
     except Exception:
         pass
     _NOFILE_BUMPED = True
@@ -169,9 +193,9 @@ def _ensure_nofile(min_limit: int = 4096) -> None:
 
 def _enable_direct_io_hints(fd: int) -> None:
     """Apply OS-specific page-cache bypass hints (F_NOCACHE on macOS)."""
-    if _IS_DARWIN:
+    if _IS_DARWIN and fcntl is not None:
         try:
-            fcntl.fcntl(fd, _F_NOCACHE, 1)
+            fcntl.fcntl(fd, getattr(fcntl, "F_NOCACHE", 48), 1)
         except Exception:
             pass
 
@@ -203,7 +227,7 @@ def _fdatasync_and_drop_cache(fd: int, *, drop_cache: bool = True) -> None:
 def _fsync_file(path: Path) -> None:
     """Best-effort fsync for persisted metadata / hot-state files."""
     try:
-        fd = os.open(str(path), os.O_RDONLY)
+        fd = _open_tracked(path, os.O_RDONLY)
         try:
             os.fsync(fd)
         finally:
@@ -215,7 +239,7 @@ def _fsync_file(path: Path) -> None:
 def _fsync_dir(path: Path) -> None:
     """Best-effort directory fsync after atomic os.replace."""
     try:
-        fd = os.open(str(path), os.O_RDONLY)
+        fd = _open_tracked(path, os.O_RDONLY)
         try:
             os.fsync(fd)
         finally:
@@ -248,7 +272,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     try:
-        fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        fd = _open_tracked(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         try:
             mv = memoryview(data)
             written = 0
@@ -328,7 +352,7 @@ def _copy_fd_prefix(src_fd: int, dst: Path, n_bytes: int, *, drop_cache: bool = 
     """Atomically stream exact `n_bytes` from a pinned open FD into `dst` (never reopens by path!)."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_dst = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-    out_fd = os.open(str(tmp_dst), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    out_fd = _open_tracked(tmp_dst, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
     if drop_cache:
         _enable_direct_io_hints(out_fd)
     try:
@@ -360,7 +384,7 @@ def _copy_concat_fd_prefixes(
     """Atomically stream & concatenate exact byte prefixes from pinned open FDs into `dst`."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_dst = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-    out_fd = os.open(str(tmp_dst), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    out_fd = _open_tracked(tmp_dst, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
     if drop_cache:
         _enable_direct_io_hints(out_fd)
     try:
@@ -447,7 +471,22 @@ def _pwrite_all(
     total = len(mv)
     written = 0
     while written < total:
-        n = os.pwrite(fd, mv[written:], offset + written)
+        if hasattr(os, "pwrite"):
+            n = os.pwrite(fd, mv[written:], offset + written)
+        else:
+            # Windows: no os.pwrite, and os.dup() shares the file offset with the
+            # original fd, so concurrent dup+lseek+write from the NVMe thread
+            # pool races on that shared offset. Reopen an independent handle per
+            # call via the tracked path instead (correctness first).
+            path = _FD_PATHS.get(fd)
+            if path is None:
+                raise OSError(f"no tracked path for fd {fd} (Windows pwrite emulation)")
+            w_fd = os.open(path, os.O_RDWR | _O_BIN)
+            try:
+                os.lseek(w_fd, offset + written, os.SEEK_SET)
+                n = os.write(w_fd, mv[written:])
+            finally:
+                os.close(w_fd)
         if n <= 0:
             raise OSError(f"Short pwrite at offset {offset + written}")
         written += n
@@ -462,7 +501,30 @@ def _pread_single(fd: int, size: int, offset: int) -> bytes:
     chunks: list[bytes] = []
     got = 0
     while got < size:
-        chunk = os.pread(fd, size - got, offset + got)
+        if hasattr(os, "pread"):
+            chunk = os.pread(fd, size - got, offset + got)
+        else:
+            # Windows: no os.pread, and os.dup() shares the file offset with the
+            # original fd, so concurrent dup+lseek+read from the NVMe thread
+            # pool races on that shared offset and silently reads the wrong
+            # region. Reopen an independent handle per call via the tracked
+            # path instead (correctness first). Fall back to dup for fds that
+            # were opened without _open_tracked (e.g. raw os.open in tests).
+            path = _FD_PATHS.get(fd)
+            if path is not None:
+                r_fd = os.open(path, os.O_RDONLY | _O_BIN)
+                try:
+                    os.lseek(r_fd, offset + got, os.SEEK_SET)
+                    chunk = os.read(r_fd, size - got)
+                finally:
+                    os.close(r_fd)
+            else:
+                dup_fd = os.dup(fd)
+                try:
+                    os.lseek(dup_fd, offset + got, os.SEEK_SET)
+                    chunk = os.read(dup_fd, size - got)
+                finally:
+                    os.close(dup_fd)
         if not chunk:
             raise EOFError(f"Unexpected EOF reading {size} bytes at offset {offset} (got {got})")
         chunks.append(chunk)
@@ -526,7 +588,7 @@ def _copy_concat_prefixes(
         and dst.exists()
         and active_sources[0][0].resolve() == dst.resolve()
     ):
-        fd = os.open(str(dst), os.O_RDONLY)
+        fd = _open_tracked(dst, os.O_RDONLY)
         try:
             _fdatasync_and_drop_cache(fd, drop_cache=drop_cache)
         finally:
@@ -535,7 +597,7 @@ def _copy_concat_prefixes(
 
     chunk_sz = 4 * 1024 * 1024
     tmp_dst = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-    out_fd = os.open(str(tmp_dst), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+    out_fd = _open_tracked(tmp_dst, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
     try:
         if drop_cache:
             _enable_direct_io_hints(out_fd)
@@ -544,7 +606,7 @@ def _copy_concat_prefixes(
         for src_path, n_bytes in active_sources:
             if not src_path.exists():
                 raise FileNotFoundError(f"Missing NVMe source file for session export: {src_path}")
-            in_fd = os.open(str(src_path), os.O_RDONLY)
+            in_fd = _open_tracked(src_path, os.O_RDONLY)
             try:
                 if drop_cache:
                     _enable_direct_io_hints(in_fd)
@@ -1155,18 +1217,18 @@ class TorchHorizonMLACache:
         self._base_readonly = bool(readonly)
         if readonly:
             if self._blk_file.exists():
-                self._blk_fd = os.open(str(self._blk_file), os.O_RDONLY)
+                self._blk_fd = _open_tracked(self._blk_file, os.O_RDONLY)
                 _enable_direct_io_hints(self._blk_fd)
             if self._box_file.exists():
-                self._box_fd = os.open(str(self._box_file), os.O_RDONLY)
+                self._box_fd = _open_tracked(self._box_file, os.O_RDONLY)
                 if self.evict_box_page_cache:
                     _enable_direct_io_hints(self._box_fd)
         else:
             self._blk_file.parent.mkdir(parents=True, exist_ok=True)
             self._box_file.parent.mkdir(parents=True, exist_ok=True)
             flags = os.O_CREAT | os.O_RDWR | (os.O_TRUNC if truncate else 0)
-            self._blk_fd = os.open(str(self._blk_file), flags, 0o600)
-            self._box_fd = os.open(str(self._box_file), flags, 0o600)
+            self._blk_fd = _open_tracked(self._blk_file, flags, 0o600)
+            self._box_fd = _open_tracked(self._box_file, flags, 0o600)
             _enable_direct_io_hints(self._blk_fd)
             if self.evict_box_page_cache:
                 _enable_direct_io_hints(self._box_fd)
@@ -1183,9 +1245,9 @@ class TorchHorizonMLACache:
             parent.mkdir(parents=True, exist_ok=True)
             d_blk = parent / f"{tag}.mla.blk"
             d_box = parent / f"{tag}.mla.box"
-            bfd = os.open(str(d_blk), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            bfd = _open_tracked(d_blk, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
             try:
-                xfd = os.open(str(d_box), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+                xfd = _open_tracked(d_box, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
             except Exception:
                 os.close(bfd)
                 d_blk.unlink(missing_ok=True)
@@ -1194,9 +1256,9 @@ class TorchHorizonMLACache:
             fallback = Path(tempfile.gettempdir())
             d_blk = fallback / f"{tag}.mla.blk"
             d_box = fallback / f"{tag}.mla.box"
-            bfd = os.open(str(d_blk), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            bfd = _open_tracked(d_blk, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
             try:
-                xfd = os.open(str(d_box), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+                xfd = _open_tracked(d_box, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
             except Exception:
                 os.close(bfd)
                 d_blk.unlink(missing_ok=True)
@@ -3563,11 +3625,11 @@ class TorchHorizonMLACache:
                 if not self._base_readonly:
                     if self._blk_fd >= 0:
                         os.close(self._blk_fd)
-                        self._blk_fd = os.open(str(self._blk_file), os.O_RDONLY)
+                        self._blk_fd = _open_tracked(self._blk_file, os.O_RDONLY)
                         _enable_direct_io_hints(self._blk_fd)
                     if self._box_fd >= 0:
                         os.close(self._box_fd)
-                        self._box_fd = os.open(str(self._box_file), os.O_RDONLY)
+                        self._box_fd = _open_tracked(self._box_file, os.O_RDONLY)
                         if self.evict_box_page_cache:
                             _enable_direct_io_hints(self._box_fd)
                     self._base_readonly = True
@@ -3579,8 +3641,8 @@ class TorchHorizonMLACache:
                 dst_box_sz = dst_layer_cipher.disk_record_bytes(self._box_bytes)
                 tmp_blk = blk_dst.with_name(f".{blk_dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
                 tmp_box = box_dst.with_name(f".{box_dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-                blk_fd = os.open(str(tmp_blk), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
-                box_fd = os.open(str(tmp_box), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+                blk_fd = _open_tracked(tmp_blk, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+                box_fd = _open_tracked(tmp_box, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
                 _enable_direct_io_hints(blk_fd)
                 if self.evict_box_page_cache:
                     _enable_direct_io_hints(box_fd)
@@ -3670,8 +3732,8 @@ class TorchHorizonMLACache:
             )
             tmp_blk = blk_dst.with_name(f".{blk_dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
             tmp_box = box_dst.with_name(f".{box_dst.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
-            blk_fd = os.open(str(tmp_blk), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
-            box_fd = os.open(str(tmp_box), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            blk_fd = _open_tracked(tmp_blk, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            box_fd = _open_tracked(tmp_box, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
             _enable_direct_io_hints(blk_fd)
             if self.evict_box_page_cache:
                 _enable_direct_io_hints(box_fd)
