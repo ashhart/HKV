@@ -56,13 +56,14 @@ requires Apple Silicon.
 
 ```powershell
 python -m pytest tests/ -q `
-  --ignore=tests/test_audit_regressions.py `
-  --ignore=tests/test_vllm_connector.py
+  --ignore=tests/test_audit_regressions.py
 ```
 
-The two ignored files import POSIX-only modules (`fcntl`, `resource`)
-transitively and are Linux/macOS test targets. `tests/test_direct_io.py` skips
-automatically on Windows when `os.pread`/`os.pwrite` are absent.
+`tests/test_audit_regressions.py` imports `mlx` transitively and is an
+Apple-Silicon-only test target. `tests/test_vllm_connector.py` now runs on
+Windows (4 tests skip via `@pytest.mark.skipif` — see below).
+`tests/test_direct_io.py` skips automatically on Windows when
+`os.pread`/`os.pwrite` are absent.
 
 ### Resolved Windows platform gaps (merged in `v0.4.1`)
 
@@ -78,6 +79,30 @@ in ~20 s) surfaced two cross-platform failures, both now fixed in `v0.4.1`:
    (fixed via PR #16): `sitecustomize.py` now validates `HKV_L4_KEY_ENV` before
    importing `horizonkv.attach` (which imports `mlx`), so fail-closed key
    validation works on Linux and Windows without `mlx`.
+
+### Resolved Windows platform gaps (vLLM KV connector, PR #21)
+
+`horizonkv/vllm_connector.py` previously crashed at import time on Windows
+(`import fcntl` → `ModuleNotFoundError`), making the whole vLLM KV-connector
+path unusable there. Fixed in PR #21:
+
+1. **POSIX-only `import fcntl` gated** behind `try/except` so the module
+   imports on Windows.
+2. **Cross-platform `_flock()` helper**: POSIX keeps `fcntl.flock()`; Windows
+   maps `LOCK_EX`/`LOCK_NB`/`LOCK_UN` onto `msvcrt.locking()`
+   (`LK_LOCK`/`LK_NBLCK`/`LK_UNLCK`).
+3. **Reader-pin refcount fix**: `msvcrt` has no shared-lock mode, so on Windows
+   `_acquire_reader_pin` relies on the in-process refcount alone (NVMe session
+   directories are single-process on Windows). Previously the shared-lock
+   acquisition silently failed yet still incremented the refcount, desyncing
+   pin state.
+
+Four `test_vllm_connector.py` tests (`test_5`, `test_12`, `test_15`, `test_22`)
+skip on Windows via `@pytest.mark.skipif`: they exercise POSIX open-file unlink
+semantics or simulate cross-process shared locks via `fcntl`. Windows cannot
+unlink or rename directories containing open files, so evict-while-open cleanup
+needs platform adaptation (deferred cleanup) to pass there. The remaining 22
+tests pass on Windows 11.
 
 ## Running the CUDA benchmark
 
