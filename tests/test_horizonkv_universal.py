@@ -1227,3 +1227,162 @@ def test_p0_9_p1_9_p1_10_cli_chat_ids_dynamic_star_export_and_lazy_sitehook(tmp_
         check=True,
     )
     assert "INFO_MLX_LM_GATE_OK" in proc_info.stdout
+
+
+def test_gqa_deepcopy_ram_mode_sorted_unordered_and_empty():
+    """Regression: copy.deepcopy() on RAM-mode HorizonGQACache (disk_dir=None) must allocate
+    buffers before populating them, isolate mutations, and preserve unordered (pos, row) state."""
+    import copy
+
+    rng = np.random.default_rng(2026)
+
+    # 1. Empty RAM-mode archive (n_tok == 0)
+    empty = HorizonGQACache(
+        4, 2, 32, hot_window=16, sink=4, k_ep=8, l4_mask=[True, False],
+        disk_dir=None, state_dtype=mx.float32,
+    )
+    empty_clone = copy.deepcopy(empty)
+    ea = empty.layer_state.l4_archives[0]
+    eca = empty_clone.layer_state.l4_archives[0]
+    assert ea is not None and eca is not None
+    assert eca.n_tok == 0 and eca._k is None
+    eca.append_evicted(
+        rng.integers(-50, 50, size=(4, 32), dtype=np.int8),
+        rng.integers(-50, 50, size=(4, 32), dtype=np.int8),
+        np.full((4,), 0.05, dtype=np.float16),
+        np.full((4,), 0.05, dtype=np.float16),
+        np.arange(10, 14, dtype=np.int32),
+    )
+    assert ea.n_tok == 0 and eca.n_tok == 4
+
+    # 2. Sorted non-empty RAM-mode archive (chronological append_evicted)
+    sorted_cache = HorizonGQACache(
+        4, 2, 32, hot_window=16, sink=4, k_ep=8, l4_mask=[True, False],
+        disk_dir=None, state_dtype=mx.float32,
+    )
+    sa = sorted_cache.layer_state.l4_archives[0]
+    assert sa is not None and not sa.is_disk
+    ps = np.arange(10, 30, dtype=np.int32)
+    sa.append_evicted(
+        rng.integers(-50, 50, size=(len(ps), 32), dtype=np.int8),
+        rng.integers(-50, 50, size=(len(ps), 32), dtype=np.int8),
+        np.full((len(ps),), 0.05, dtype=np.float16),
+        np.full((len(ps),), 0.05, dtype=np.float16),
+        ps,
+    )
+    assert sa.n_tok == len(ps) and sa._sorted is True
+    sa_k_snap = sa._k[: len(ps)].copy()
+    sa_clone = copy.deepcopy(sorted_cache)
+    sca = sa_clone.layer_state.l4_archives[0]
+    assert sca is not None and sca._k is not sa._k and sca._sorted is True
+    for name in ("_k", "_v", "_ks", "_vs", "_pos"):
+        src_buf = getattr(sa, name)
+        dst_buf = getattr(sca, name)
+        np.testing.assert_array_equal(dst_buf[: sa.n_tok], src_buf[: sa.n_tok])
+        assert not np.shares_memory(src_buf, dst_buf)
+    assert sca.n_tok == len(ps) and sca.all_positions() == set(ps.tolist())
+    assert sca.host_bytes() == sa.host_bytes()
+    sca.append_evicted(
+        rng.integers(-50, 50, size=(4, 32), dtype=np.int8),
+        rng.integers(-50, 50, size=(4, 32), dtype=np.int8),
+        np.full((4,), 0.05, dtype=np.float16),
+        np.full((4,), 0.05, dtype=np.float16),
+        np.arange(30, 34, dtype=np.int32),
+    )
+    assert sa.n_tok == len(ps) and sa.all_positions() == set(ps.tolist())
+    np.testing.assert_array_equal(sa._k[: len(ps)], sa_k_snap)
+    assert sca.n_tok == len(ps) + 4
+
+    # 3. Non-empty RAM-mode archive populated through forward_chunk() (exact real-world deepcopy path)
+    orig = HorizonGQACache(
+        4, 2, 32, hot_window=16, sink=4, k_ep=8, l4_mask=[True, False],
+        disk_dir=None, state_dtype=mx.float32,
+    )
+    q = mx.array(rng.standard_normal((4, 48, 32)).astype(np.float32))
+    k = mx.array(rng.standard_normal((2, 48, 32)).astype(np.float32))
+    v = mx.array(rng.standard_normal((2, 48, 32)).astype(np.float32))
+    mx.eval(orig.layer_state.forward_chunk(q, k, q, k, v), *orig.layer_state.eval_tensors())
+    oa = orig.layer_state.l4_archives[0]
+    assert oa is not None and not oa.is_disk and oa.n_tok > 0
+    orig_n = oa.n_tok
+    orig_pos = set(oa.all_positions())
+    orig_hb = oa.host_bytes()
+    orig_k_snap = oa._k[:orig_n].copy()
+
+    fork = copy.deepcopy(orig)
+    fa = fork.layer_state.l4_archives[0]
+    assert fa is not None and not fa.is_disk
+    assert fa._k is not oa._k
+    assert fa.n_tok == orig_n
+    assert fa.all_positions() == orig_pos
+    assert fa.host_bytes() == orig_hb
+
+    qg = rng.standard_normal((2, 32)).astype(np.float32)
+    res_o = oa.query_per_head_topk_union(qg, k_per_q=4, expand_lo=-1, expand_hi=2)
+    res_f = fa.query_per_head_topk_union(qg, k_per_q=4, expand_lo=-1, expand_hi=2)
+    assert res_o is not None and res_f is not None
+    for arr_o, arr_f in zip(res_o, res_f):
+        np.testing.assert_array_equal(arr_o, arr_f)
+
+    # Advance fork past more tokens; original must remain untouched
+    mx.eval(
+        fork.layer_state.forward_chunk(q[:, :16], k[:, :16], q[:, :16], k[:, :16], v[:, :16]),
+        *fork.layer_state.eval_tensors(),
+    )
+    assert oa.n_tok == orig_n
+    assert oa.all_positions() == orig_pos
+    assert oa.host_bytes() == orig_hb
+    np.testing.assert_array_equal(oa._k[:orig_n], orig_k_snap)
+    assert fa.n_tok == orig_n + 16
+
+    # 4. Unordered RAM-mode archive: both BEFORE _ensure_uo_sorted() (_uo_pos is None) and AFTER
+    uo_cache = HorizonGQACache(
+        4, 2, 32, hot_window=16, sink=4, k_ep=8, l4_mask=[True, False],
+        disk_dir=None, state_dtype=mx.float32,
+    )
+    ua = uo_cache.layer_state.l4_archives[0]
+    assert ua is not None
+    p1 = np.array([100, 101, 102, 103, 50, 55, 52, 60], dtype=np.int32)
+    ua.append_evicted(
+        rng.integers(-50, 50, size=(len(p1), 32), dtype=np.int8),
+        rng.integers(-50, 50, size=(len(p1), 32), dtype=np.int8),
+        np.full((len(p1),), 0.05, dtype=np.float16),
+        np.full((len(p1),), 0.05, dtype=np.float16),
+        p1,
+    )
+    assert ua._sorted is False and ua._uo_pos is None and ua._uo_sorted_dirty is True
+
+    # 4a. Clone BEFORE _uo_pos is built
+    uo_fork_pre = copy.deepcopy(uo_cache)
+    ufa_pre = uo_fork_pre.layer_state.l4_archives[0]
+    assert ufa_pre is not None
+    assert ufa_pre._sorted is False and ufa_pre._uo_pos is None and ufa_pre._uo_sorted_dirty is True
+    assert ufa_pre.all_positions() == set(p1.tolist())
+
+    # 4b. Build _uo_pos on original, then clone AFTER it is populated
+    ua._ensure_uo_sorted()
+    assert ua._uo_pos is not None and ua._uo_n == len(p1) and ua._uo_sorted_dirty is False
+    uo_fork_post = copy.deepcopy(uo_cache)
+    ufa_post = uo_fork_post.layer_state.l4_archives[0]
+    assert ufa_post is not None
+    assert ufa_post._uo_pos is not None and ufa_post._uo_pos is not ua._uo_pos
+    assert ufa_post._uo_row is not None and ufa_post._uo_row is not ua._uo_row
+    assert ufa_post._uo_n == len(p1) and ufa_post._uo_sorted_dirty is False
+    np.testing.assert_array_equal(ufa_post._uo_pos[: ufa_post._uo_n], ua._uo_pos[: ua._uo_n])
+    np.testing.assert_array_equal(ufa_post._uo_row[: ufa_post._uo_n], ua._uo_row[: ua._uo_n])
+
+    # Post-fork out-of-order append + sort on clone leaves original untouched
+    p2 = np.array([20, 25, 22, 30], dtype=np.int32)
+    ufa_post.append_evicted(
+        rng.integers(-50, 50, size=(len(p2), 32), dtype=np.int8),
+        rng.integers(-50, 50, size=(len(p2), 32), dtype=np.int8),
+        np.full((len(p2),), 0.05, dtype=np.float16),
+        np.full((len(p2),), 0.05, dtype=np.float16),
+        p2,
+    )
+    ufa_post._ensure_uo_sorted()
+    np.testing.assert_array_equal(
+        ufa_post._uo_pos[: ufa_post._uo_n],
+        np.sort(np.concatenate([p1, p2])),
+    )
+    assert ua._uo_n == len(p1) and ua.all_positions() == set(p1.tolist())

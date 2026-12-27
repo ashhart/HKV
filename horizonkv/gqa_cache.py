@@ -60,10 +60,11 @@ def _clone_l4_archive(arch: Optional[GroupL4Archive]) -> Optional[GroupL4Archive
         box_top_blocks=arch.box_top_blocks,
         unlink_on_close=arch._unlink_on_close,
     )
-    clone.n_tok = arch.n_tok
     clone._sorted = arch._sorted
     clone._last_pos = arch._last_pos
+    clone._uo_sorted_dirty = bool(arch._uo_sorted_dirty)
     if arch.is_disk:
+        clone.n_tok = arch.n_tok
         clone._n_blocks = arch._n_blocks
         clone._tail_n = arch._tail_n
         if arch._n_blocks > 0:
@@ -85,16 +86,8 @@ def _clone_l4_archive(arch: Optional[GroupL4Archive]) -> Optional[GroupL4Archive
             clone._tail_ks[:tn] = arch._tail_ks[:tn]
             clone._tail_vs[:tn] = arch._tail_vs[:tn]
             clone._tail_pos[:tn] = arch._tail_pos[:tn]
-        if arch._uo_pos is not None and arch._uo_row is not None:
-            clone._uo_cap = int(arch._uo_cap)
-            clone._uo_n = int(arch._uo_n)
-            clone._uo_sorted_dirty = bool(arch._uo_sorted_dirty)
-            clone._uo_pos = np.empty((clone._uo_cap,), dtype=np.int32)
-            clone._uo_row = np.empty((clone._uo_cap,), dtype=np.int32)
-            if clone._uo_n > 0:
-                clone._uo_pos[: clone._uo_n] = arch._uo_pos[: clone._uo_n]
-                clone._uo_row[: clone._uo_n] = arch._uo_row[: clone._uo_n]
     elif arch.n_tok > 0:
+        # Allocate while clone.n_tok == 0 so _ensure_cap() does not read clone._k (None).
         clone._ensure_cap(arch.n_tok)
         n = arch.n_tok
         clone._k[:n] = arch._k[:n]
@@ -102,6 +95,15 @@ def _clone_l4_archive(arch: Optional[GroupL4Archive]) -> Optional[GroupL4Archive
         clone._ks[:n] = arch._ks[:n]
         clone._vs[:n] = arch._vs[:n]
         clone._pos[:n] = arch._pos[:n]
+        clone.n_tok = n
+    if arch._uo_pos is not None and arch._uo_row is not None:
+        clone._uo_cap = int(arch._uo_cap)
+        clone._uo_n = int(arch._uo_n)
+        clone._uo_pos = np.empty((clone._uo_cap,), dtype=np.int32)
+        clone._uo_row = np.empty((clone._uo_cap,), dtype=np.int32)
+        if clone._uo_n > 0:
+            clone._uo_pos[: clone._uo_n] = arch._uo_pos[: clone._uo_n]
+            clone._uo_row[: clone._uo_n] = arch._uo_row[: clone._uo_n]
     return clone
 
 
