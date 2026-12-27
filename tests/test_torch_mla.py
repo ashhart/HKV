@@ -36,6 +36,7 @@ from horizonkv.torch_mla import (
     TorchHorizonMLASession,
     _compute_box_bounds,
     _fp16_scale_ceil,
+    _open_tracked,
     _pread_all,
     torch_mla_absorbed_attention,
     wrap_hf_deepseek_mla,
@@ -700,8 +701,12 @@ def test_multi_query_causality_invariance_and_stage1_pruning(tmp_path: Path):
         k_b, v_b = cache.fetch_active_latents(q_b, pe, torch.zeros(4, 32), torch.zeros(4, 16))
         y_b = torch_mla_absorbed_attention(q_b, pe, k_b, v_b, scale=0.1, mask="causal")
 
-        # Prefix queries 0 and 1 must be strictly invariant to changes in future queries 2 and 3!
-        assert float((y_a[:, :2] - y_b[:, :2]).abs().max().item()) == 0.0
+        # Prefix queries 0 and 1 must be invariant to changes in future queries 2 and 3.
+        # Bit-exact 0.0 only holds when both attend() calls reduce the identical prefix
+        # in the identical order; on x86_64 Windows the float32 BLAS reduction order
+        # differs between calls (~2.4e-07 observed), the same platform class as issue #7.
+        # Assert a float32-epsilon bound instead, which still fails on any real leak.
+        assert float((y_a[:, :2] - y_b[:, :2]).abs().max().item()) <= 1e-6
 
 
 def test_mid_decode_save_resume_exact_parity_and_relocatable_dir(tmp_path: Path):
@@ -1035,7 +1040,11 @@ def test_parallel_pread_and_evict_box_page_cache_knob(tmp_path: Path):
     blob_path.write_bytes(payload)
     import os
 
-    fd = os.open(str(blob_path), os.O_RDONLY)
+    # Use _open_tracked so the fd is registered: on Windows the parallel
+    # pread emulation reopens an independent handle per worker (os.dup would
+    # share the file offset and race), and O_BINARY avoids text-mode 0x1A
+    # truncation of this binary payload.
+    fd = _open_tracked(blob_path, os.O_RDONLY)
     try:
         got_full = _pread_all(fd, len(payload), 0, drop_cache=True, parallel=True)
         got_slice = _pread_all(fd, 300_000, 17_321, drop_cache=False, parallel=True)
