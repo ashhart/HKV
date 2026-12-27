@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -581,6 +582,12 @@ def test_4_full_restore_scatter_vllm_paged_kv_parity(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows cannot unlink/rename directories containing open files "
+    "(no POSIX open-file unlink semantics); evict-while-open needs platform "
+    "adaptation (deferred cleanup) to pass on Windows.",
+)
 def test_5_multi_session_isolation_and_evict_session_zero_stray_files(tmp_path: Path):
     """Verify two concurrent sessions remain strictly isolated on NVMe and in `registry.json`,
     and `evict_session` cleanly removes all files with zero stray leftovers."""
@@ -1513,6 +1520,11 @@ def test_11_batched_multi_request_save_slot_mapping_isolation(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows cannot unlink directories containing open files; "
+    "evict-while-open superseded-dir cleanup needs platform adaptation.",
+)
 def test_12_crash_safe_atomic_resave_preserves_live_reader_and_flock(tmp_path: Path):
     """Re-saving the exact same prefix hash MUST stage into a brand-new UUID directory,
     never O_TRUNC or unlink an open live reader's files, atomically swap registry.json
@@ -2018,6 +2030,12 @@ def test_14_p0_4_reordered_multi_request_save_no_contamination(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Test simulates a cross-process shared lock via fcntl.flock(LOCK_SH); "
+    "msvcrt.locking has no shared-lock mode, so this simulation is POSIX-only. "
+    "Reader-pin refcount behaviour is covered by other tests on Windows.",
+)
 def test_15_p0_5_evict_session_and_expired_honor_reader_pins_and_flock(tmp_path: Path):
     """`SessionRegistry.evict_session` and `evict_expired` MUST persist registry.json first
     and route directory deletion strictly through `_try_unlink_superseded_dir`, preserving
@@ -2749,6 +2767,11 @@ def test_21_p1_2_multi_request_block_ids_save_preserves_per_request_num_tokens(t
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows cannot unlink directories containing open files; "
+    "superseded-dir TOCTOU cleanup needs platform adaptation.",
+)
 def test_22_p1_3_superseded_dir_toctou_retry_and_reader_lock_inode_check(tmp_path: Path, monkeypatch):
     """If a concurrent writer supersedes & unlinks `spec.session_dir` between `build_connector_meta`
     and `start_load_kv`, `start_load_kv` MUST recover cleanly via `registry.lookup_prefix_hash`.
