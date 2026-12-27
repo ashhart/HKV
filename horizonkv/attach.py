@@ -147,7 +147,11 @@ def _session_nvme_dir(base_dir: Optional[Union[str, Path]]) -> Optional[Path]:
 
 
 def _default_l4_mask(n_full: int, n_kv: int, l4_frac: float) -> list[list[bool]]:
-    """Select `l4_frac` of `(layer, kv_group)` pairs centered on middle-to-upper retrieval depth."""
+    """Select `l4_frac` of `(layer, KV group)` pairs centered on middle-to-upper retrieval depth.
+
+    Unselected `(layer, KV group)` pairs have no L4 archive and permanently discard non-sink
+    KV entries once evicted past L1 and L2 (`l4_frac=1.0` archives all pairs).
+    """
     if l4_frac <= 0.0 or n_full == 0:
         return [[False] * n_kv for _ in range(n_full)]
     if l4_frac >= 1.0:
@@ -186,6 +190,20 @@ def attach(
     is never trapped in a reference cycle) so standard `mlx_lm.generate`,
     `stream_generate`, and `mlx_lm.server` run in strictly O(1) GPU VRAM + O(1) Host RAM
     + O(T) NVMe storage automatically.
+
+    Note on `l4_frac`:
+      On standard GQA models, `l4_frac` (default `0.50`) controls the fraction of
+      `(layer, KV group)` pairs with an L4 cold archive. The default selection can
+      leave entire layers without L4 coverage.
+
+      Unarchived pairs permanently discard non-sink KV entries once evicted from L1
+      and L2. `cache_stats()` reports these losses as `dropped_kv_tokens`, summed
+      across `(layer, KV group)` pairs.
+
+      Set `l4_frac=1.0` to enable L4 coverage for all GQA pairs and prevent drops
+      caused by missing archives.
+
+      `l4_frac` does not apply to Qwen4 or MLA.
     """
     family = detect_architecture(model)
     base_nvme = Path(nvme_dir) if nvme_dir is not None else None
@@ -408,13 +426,28 @@ def attach(
 
 
 def cache_stats(caches: list[Any]) -> dict[str, Any]:
-    """Honest byte breakdown across ALL HorizonKV cache families (hot KV, working set, total active KV, L4, MLX active)."""
+    """Honest byte breakdown across ALL HorizonKV cache families.
+
+    Includes GPU hot KV, L4 working set, total active KV, L4 Host/NVMe bytes, MLX active
+    memory, and GQA eviction-loss counters:
+      - `dropped_kv_tokens`: total non-sink KV entries permanently discarded due to
+        missing L4 archives, summed across unarchived `(layer, KV group)` pairs. Counts
+        KV entries, not distinct input tokens (one token position can contribute once per
+        unarchived `(layer, KV group)` pair). Does not verify the integrity of existing
+        L4 archives; 0 for non-instrumented cache families.
+      - `unarchived_kv_groups`: total GQA `(layer, KV group)` pairs with no L4 archive.
+
+    Note: collecting `dropped_kv_tokens` on unarchived GQA caches may evaluate pending
+    GPU position arrays.
+    """
     gpu_kv = 0
     hot_kv = 0
     working_set = 0
     other_gpu = 0
     l4_host = 0
     l4_disk = 0
+    dropped_kv_tokens = 0
+    unarchived_kv_groups = 0
     max_offset = 0
     horizon_offsets: set[int] = set()
     n_horizon = 0
@@ -439,6 +472,12 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
                 hot_kv += tot_c
             l4_host += int(c.host_bytes())
             l4_disk += int(c.disk_bytes())
+            get_dropped = getattr(c, "dropped_kv_tokens", None)
+            if callable(get_dropped):
+                dropped_kv_tokens += int(get_dropped())
+            get_unarchived = getattr(c, "unarchived_kv_groups", None)
+            if callable(get_unarchived):
+                unarchived_kv_groups += int(get_unarchived())
         elif hasattr(c, "nbytes"):
             try:
                 other_gpu += int(c.nbytes)
@@ -468,6 +507,8 @@ def cache_stats(caches: list[Any]) -> dict[str, Any]:
         "working_set_bytes": working_set,
         "l4_host_bytes": l4_host,
         "l4_nvme_bytes": l4_disk,
+        "dropped_kv_tokens": dropped_kv_tokens,
+        "unarchived_kv_groups": unarchived_kv_groups,
         "offset": max_offset,
         "offset_consistent": len(horizon_offsets) <= 1,
         "n_layers": len(caches),

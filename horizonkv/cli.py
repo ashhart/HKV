@@ -244,6 +244,11 @@ def _resolve_cli_encryption(args: argparse.Namespace) -> tuple[bool, Optional[by
     return bool(getattr(args, "encrypt_l4", False)), None
 
 
+def _dropped_kv_suffix(stats: Mapping[str, Any]) -> str:
+    n = int(stats.get("dropped_kv_tokens", 0))
+    return f" | Dropped GQA KV entries (cache total): {n:,}" if n > 0 else ""
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     import mlx.core as mx
     from mlx_lm import load, stream_generate
@@ -298,12 +303,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         gen_tps = getattr(last_resp, "generation_tps", 0.0) if last_resp else 0.0
         gen_toks = getattr(last_resp, "generation_tokens", 0) if last_resp else 0
         prompt_toks = getattr(last_resp, "prompt_tokens", 0) if last_resp else 0
+        dropped_s = _dropped_kv_suffix(stats)
         print(
             f"\n[HorizonKV Telemetry] "
             f"Tokens: {prompt_toks} prompt + {gen_toks} gen | "
             f"GPU KV: {stats['gpu_kv_mib']:.2f} MiB | "
             f"L4 Host: {stats['l4_host_mib']:.4f} MiB | "
-            f"L4 NVMe: {stats['l4_nvme_mib']:.2f} MiB | "
+            f"L4 NVMe: {stats['l4_nvme_mib']:.2f} MiB{dropped_s} | "
             f"Peak GPU: {peak_gib:.2f} GiB | "
             f"Speed: {prompt_tps:.1f} prefill / {gen_tps:.1f} tok/s",
             file=sys.stderr,
@@ -373,9 +379,10 @@ def _cmd_chat(args: argparse.Namespace) -> int:
                 continue
             if user_text == "/stats":
                 st = cache_stats(caches)
+                dropped_s = _dropped_kv_suffix(st)
                 print(
                     f"[HorizonKV] Offset: {st['offset']} | GPU KV: {st['gpu_kv_mib']:.2f} MiB | "
-                    f"L4 Host: {st['l4_host_mib']:.4f} MiB | L4 NVMe: {st['l4_nvme_mib']:.2f} MiB | "
+                    f"L4 Host: {st['l4_host_mib']:.4f} MiB | L4 NVMe: {st['l4_nvme_mib']:.2f} MiB{dropped_s} | "
                     f"Peak GPU: {_peak_gpu_gib():.2f} GiB",
                     file=sys.stderr,
                 )
@@ -424,10 +431,11 @@ def _cmd_chat(args: argparse.Namespace) -> int:
             cached_ids = _record_chat_turn_committed_ids(
                 cached_ids + delta_ids, turn_token_ids, st["offset"]
             )
+            dropped_s = _dropped_kv_suffix(st)
             print(
                 f"[HorizonKV] GPU KV: {st['gpu_kv_mib']:.2f} MiB | "
                 f"L4 Host: {st['l4_host_mib']:.4f} MiB | "
-                f"L4 NVMe: {st['l4_nvme_mib']:.2f} MiB | "
+                f"L4 NVMe: {st['l4_nvme_mib']:.2f} MiB{dropped_s} | "
                 f"Peak GPU: {_peak_gpu_gib():.2f} GiB | {gen_tps:.1f} tok/s",
                 file=sys.stderr,
             )
@@ -622,7 +630,16 @@ def _add_common_hkv_args(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--hot-window", type=int, default=512, help="L1_hot GPU sliding window tokens (default: 512).")
     p.add_argument("--l2-slots", type=int, default=256, help="Per-KV-group int8 L2 slots for GQA models (default: 256).")
-    p.add_argument("--l4-frac", type=float, default=0.50, help="Fraction of GQA KV groups with L4 cold archive (default: 0.50).")
+    p.add_argument(
+        "--l4-frac",
+        type=float,
+        default=0.50,
+        help=(
+            "Fraction of GQA (layer, KV group) pairs with L4 archives "
+            "(default: 0.50). Unarchived pairs permanently discard KV entries "
+            "evicted past L1/L2. Use 1.0 for full L4 coverage."
+        ),
+    )
     p.add_argument("--refresh-interval", type=int, default=16, help="Decode working-set L4 refresh interval (default: 16).")
     p.add_argument("--head-profiles", type=str, default=None, help="Optional tomography head_profiles.json for GQA compilation.")
     p.add_argument(

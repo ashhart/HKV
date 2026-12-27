@@ -323,6 +323,22 @@ class HorizonGQACache:
         """Exact honest NVMe bytes stored on disk for L4 cold archive."""
         return int(self.layer_state.l4_disk_bytes())
 
+    def archived_kv_groups(self) -> int:
+        """Number of KV groups in this layer backed by an L4 cold archive."""
+        return int(self.layer_state.archived_kv_groups())
+
+    def unarchived_kv_groups(self) -> int:
+        """Number of KV groups in this layer without an L4 cold archive."""
+        return int(self.layer_state.unarchived_kv_groups())
+
+    def dropped_kv_tokens_per_group(self) -> list[int]:
+        """Non-sink KV entries permanently dropped due to missing L4 archives, per KV group."""
+        return self.layer_state.dropped_kv_tokens_per_group()
+
+    def dropped_kv_tokens(self) -> int:
+        """Total non-sink KV entries permanently dropped across unarchived KV groups."""
+        return int(self.layer_state.dropped_kv_tokens())
+
     def close(self) -> None:
         dirs_to_prune: set[Path] = set()
         for a in getattr(self.layer_state, "l4_archives", ()):

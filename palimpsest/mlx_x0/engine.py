@@ -610,6 +610,62 @@ class X0LayerState:
         """Exact honest byte count of L4 cold archive stored on NVMe disk."""
         return sum(a.disk_bytes() for a in self.l4_archives if a is not None)
 
+    def archived_kv_groups(self) -> int:
+        """Number of KV groups in this layer backed by an L4 cold archive."""
+        return sum(1 for a in self.l4_archives if a is not None)
+
+    def unarchived_kv_groups(self) -> int:
+        """Number of KV groups in this layer with no L4 cold archive (evictions drop permanently)."""
+        return sum(1 for a in self.l4_archives if a is None)
+
+    def dropped_kv_tokens_per_group(self) -> list[int]:
+        """Non-sink KV entries permanently dropped due to missing L4 archives, per KV group.
+
+        Derives the promoted boundary directly from live buffer shapes (zero hot-path state):
+        `promoted_end = max(0, self.t - n_ring - n_med)`. Groups backed by an L4 archive
+        always report 0 (this does not verify L4 archive integrity). Unarchived groups report
+        `max(0, n_promoted - len(live_l2))` where `live_l2` is the set of distinct positions
+        in `[SINK, promoted_end)` currently retained in L2 ep/hh.
+
+        Note: reading this counter on unarchived groups with L2 banks evaluates pending GPU
+        position arrays (batched in a single `mx.eval`).
+        """
+        n_ring = int(self.ring_pos.shape[0])
+        n_med = int(self.med_pos.shape[0]) if self.W_med > 0 else 0
+        promoted_end = max(0, int(self.t) - n_ring - n_med)
+        n_prom = max(0, promoted_end - self.SINK)
+        if n_prom <= 0:
+            return [0] * self.n_kv
+
+        to_eval: list[mx.array] = []
+        for g in range(self.n_kv):
+            if self.l4_archives[g] is not None:
+                continue
+            if self.K_ep_g[g] > 0:
+                to_eval.append(self.ep_pos[g])
+            if self.K_hh_g[g] > 0:
+                to_eval.append(self.hh_pos[g])
+        if to_eval:
+            mx.eval(*to_eval)
+
+        out: list[int] = []
+        lo = self.SINK
+        for g in range(self.n_kv):
+            if self.l4_archives[g] is not None:
+                out.append(0)
+                continue
+            live_l2: set[int] = set()
+            if self.K_ep_g[g] > 0:
+                live_l2.update(p for p in self.ep_pos[g].tolist() if lo <= p < promoted_end)
+            if self.K_hh_g[g] > 0:
+                live_l2.update(p for p in self.hh_pos[g].tolist() if lo <= p < promoted_end)
+            out.append(max(0, n_prom - len(live_l2)))
+        return out
+
+    def dropped_kv_tokens(self) -> int:
+        """Total non-sink KV entries permanently dropped across unarchived KV groups in this layer."""
+        return sum(self.dropped_kv_tokens_per_group())
+
     def close_l4(self) -> None:
         for a in self.l4_archives:
             if a is not None:

@@ -1756,3 +1756,377 @@ def test_qwen4_v030_p0_p1_regressions(tmp_path: Path) -> None:
         assert len(set(ages)) > 1, f"Loaded mid-decode session stayed lock-step unstaggered: {ages}"
     finally:
         close_qwen4_cache(reloaded)
+
+
+def _make_mini_gqa_model(n_layers: int = 2) -> nn.Module:
+    class _MiniGQAAttn(nn.Module):
+        def __init__(self, dim: int = 64, n_heads: int = 4, n_kv_heads: int = 2, head_dim: int = 16):
+            super().__init__()
+            self.n_heads = n_heads
+            self.n_kv_heads = n_kv_heads
+            self.head_dim = head_dim
+            self.scale = head_dim ** -0.5
+            self.q_proj = nn.Linear(dim, n_heads * head_dim, bias=False)
+            self.k_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=False)
+            self.v_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=False)
+            self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=False)
+            self.rope = nn.RoPE(head_dim)
+
+    class _MiniGQALayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = _MiniGQAAttn()
+
+    class _MiniGQAModel(nn.Module):
+        def __init__(self, count: int):
+            super().__init__()
+            self.layers = [_MiniGQALayer() for _ in range(count)]
+
+        def __call__(self, x, cache=None):
+            for layer, c in zip(self.layers, cache):
+                x = layer.self_attn(x, cache=c)
+            return x
+
+    return _MiniGQAModel(n_layers)
+
+
+def _oracle_dropped_per_group(st: Any, total_tokens: int) -> list[int]:
+    """Independent ground-truth retained-position oracle matching Issue #3's formula."""
+    ring_s = set(st.ring_pos.tolist()) if st.ring_pos.shape[0] > 0 else set()
+    med_s = set(st.med_pos.tolist()) if (st.W_med > 0 and st.med_pos.shape[0] > 0) else set()
+    sink_s = set(range(st.n_sink))
+    out: list[int] = []
+    for g in range(st.n_kv):
+        if st.l4_archives[g] is not None:
+            out.append(0)
+            continue
+        gpu_g = set(sink_s) | ring_s | med_s
+        if st.K_ep_g[g] > 0:
+            gpu_g |= {p for p in st.ep_pos[g].tolist() if p >= 0}
+        if st.K_hh_g[g] > 0:
+            gpu_g |= {p for p in st.hh_pos[g].tolist() if p >= 0}
+        out.append(total_tokens - len(gpu_g))
+    return out
+
+
+def test_gqa_dropped_kv_issue_3_reproduction(tmp_path: Path):
+    """Exact Issue #3 repro: group 0 archived (0 dropped), group 1 unarchived (3,324 dropped)."""
+    T, C, D, NQ, NKV = 4096, 256, 64, 4, 2
+    cache = HorizonGQACache(
+        NQ, NKV, D, l4_mask=[True, False],
+        disk_dir=tmp_path / "issue3_repro", state_dtype=mx.float32,
+    )
+    try:
+        st = cache.layer_state
+        rng = np.random.default_rng(0)
+        rand = lambda n: mx.array(rng.standard_normal((n, C, D)).astype(np.float32))
+        for _ in range(T // C):
+            q, k, v = rand(NQ), rand(NKV), rand(NKV)
+            mx.eval(st.forward_chunk(q, k, q, k, v, query_l4=False), *st.eval_tensors())
+
+        expected_gone = []
+        for g in range(NKV):
+            gpu = set(range(st.n_sink)) | set(np.array(st.ring_pos).tolist())
+            gpu |= {p for p in np.array(st.ep_pos[g]).tolist() if p >= 0}
+            arch = st.l4_archives[g]
+            l4 = arch.all_positions() if arch else set()
+            expected_gone.append(T - len(gpu | l4))
+
+        assert expected_gone == [0, 3324]
+        assert cache.archived_kv_groups() == 1
+        assert cache.unarchived_kv_groups() == 1
+        assert cache.dropped_kv_tokens_per_group() == expected_gone
+        assert cache.dropped_kv_tokens() == 3324
+
+        stats = cache_stats([cache])
+        assert stats["dropped_kv_tokens"] == 3324
+        assert stats["unarchived_kv_groups"] == 1
+    finally:
+        close_cache([cache])
+
+
+def test_attach_default_l4_coverage(tmp_path: Path):
+    """Omitting `l4_frac` defaults to 0.50: half of GQA (layer, KV group) pairs drop evicted KV."""
+    m = _make_mini_gqa_model(n_layers=2)
+    attach(m, nvme_dir=tmp_path / "default_frac", hot_window=16, l2_slots=8)
+    cs = m.make_cache()
+    try:
+        x = mx.random.normal((1, 64, 64)).astype(mx.bfloat16)
+        mx.eval(m(x, cache=cs), *[t for c in cs for t in c.state])
+        st = cache_stats(cs)
+        assert st["unarchived_kv_groups"] == 2
+        # 64 tokens, sink=4, W=16 => 44 promoted non-sink tokens per group; 8 kept in L2 => 36 dropped per unarchived pair
+        assert st["dropped_kv_tokens"] == 2 * (64 - 4 - 16 - 8)
+    finally:
+        close_cache(cs)
+
+
+def test_gqa_dropped_kv_fraction_extremes(tmp_path: Path):
+    """Verify l4_frac=1.0, l4_frac=0.0, no-L2, sink=0, and HH-only drop accounting."""
+    from palimpsest.mlx_x0.engine import X0Config, X0LayerState, make_default_layer_params
+
+    def _run_frac(l4_frac: float) -> dict:
+        m = _make_mini_gqa_model(n_layers=2)
+        attach(m, nvme_dir=tmp_path / f"frac_{l4_frac}", hot_window=16, l2_slots=8, l4_frac=l4_frac)
+        cs = m.make_cache()
+        try:
+            x = mx.random.normal((1, 64, 64)).astype(mx.bfloat16)
+            mx.eval(m(x, cache=cs), *[t for c in cs for t in c.state])
+            return cache_stats(cs)
+        finally:
+            close_cache(cs)
+
+    st_full = _run_frac(1.0)
+    assert st_full["unarchived_kv_groups"] == 0
+    assert st_full["dropped_kv_tokens"] == 0
+
+    st_zero = _run_frac(0.0)
+    assert st_zero["unarchived_kv_groups"] == 4
+    assert st_zero["dropped_kv_tokens"] == 4 * (64 - 4 - 16 - 8)
+
+    # K_ep=0, K_hh=0, l4_mask=[False]
+    c_nol2 = HorizonGQACache(
+        2, 1, 32, hot_window=16, sink=4, k_ep=0, k_hh=0, l4_mask=[False], state_dtype=mx.float32
+    )
+    try:
+        st0 = c_nol2.layer_state
+        for _ in range(4):
+            q = mx.random.normal((2, 16, 32))
+            k = mx.random.normal((1, 16, 32))
+            v = mx.random.normal((1, 16, 32))
+            mx.eval(st0.forward_chunk(q, k, q, k, v), *st0.eval_tensors())
+        assert c_nol2.dropped_kv_tokens_per_group() == [64 - 4 - 16]
+        assert c_nol2.dropped_kv_tokens() == 44
+    finally:
+        close_cache([c_nol2])
+
+    # sink=0 and HH-only bank
+    params = make_default_layer_params(1, 2, 1, 32)[0]
+    params.delta_scale = 0.0
+    cfg_hh = X0Config(
+        w_per_layer=[16], k_ep_per_layer=[[0]], k_hh_per_layer=[[6]],
+        sink=0, nov_mode="none", ep_score_mode="nov_only", use_delta=False, use_sharp=False,
+        state_dtype=mx.float32, l2_bits=8, decode_slack=0,
+    )
+    st_hh = X0LayerState(params, 2, 1, 32, W=16, K_ep=[0], K_hh=[6], cfg=cfg_hh, l4_mask=[False])
+    mx.eval(st_hh.forward_chunk(
+        mx.random.normal((2, 40, 32)), mx.random.normal((1, 40, 32)),
+        mx.random.normal((2, 40, 32)), mx.random.normal((1, 40, 32)),
+        mx.random.normal((1, 40, 32)),
+    ), *st_hh.eval_tensors())
+    assert st_hh.dropped_kv_tokens_per_group() == _oracle_dropped_per_group(st_hh, 40)
+    assert st_hh.dropped_kv_tokens() == 40 - 16 - 6
+
+
+def test_gqa_dropped_kv_medium_and_decode_slack():
+    """Verify dropped-KV count matches the independent oracle at every transition
+    across L1_hot, L1_med, first L2 overflow, last decode-slack step, and post-slack eviction."""
+    from palimpsest.mlx_x0.engine import X0Config, X0LayerState, make_default_layer_params
+
+    params = make_default_layer_params(1, 4, 2, 32)[0]
+    params.delta_scale = 0.0
+    cfg_med = X0Config(
+        w_per_layer=[16], w_med=12, k_ep_per_layer=[[6, 0]], k_hh_per_layer=[[4, 0]],
+        sink=4, nov_mode="none", ep_score_mode="nov_only", use_delta=False, use_sharp=False,
+        state_dtype=mx.float32, l2_bits=8, decode_slack=4,
+    )
+    st = X0LayerState(params, 4, 2, 32, W=16, K_ep=[6, 0], K_hh=[4, 0], cfg=cfg_med, l4_mask=[False, False])
+
+    # Cover: <= SINK+W (20), == SINK+W+W_med (32), first promotion (36),
+    # slack steps 1..4 (37..40), post-slack eviction (41), and a second slack cycle
+    # past SINK+W+W_med+K_ep+K_hh (42) so group 0 overflows L2 and drops too.
+    chunk_schedule = (16, 4, 12, 4) + (1,) * 16
+    for ch in chunk_schedule:
+        mx.eval(st.forward_chunk(
+            mx.random.normal((4, ch, 32)), mx.random.normal((2, ch, 32)),
+            mx.random.normal((4, ch, 32)), mx.random.normal((2, ch, 32)),
+            mx.random.normal((2, ch, 32)),
+        ), *st.eval_tensors())
+        expected = _oracle_dropped_per_group(st, st.t)
+        assert st.dropped_kv_tokens_per_group() == expected, f"mismatch at t={st.t}: {expected}"
+    assert st.dropped_kv_tokens_per_group()[0] > 0
+    assert st.dropped_kv_tokens_per_group()[1] > st.dropped_kv_tokens_per_group()[0]
+
+
+def test_gqa_dropped_kv_ep_hh_overlap_and_invalid_slots():
+    """Only distinct positions inside [SINK, promoted_end) retained in EP/HH reduce dropped count."""
+    from palimpsest.mlx_x0.engine import X0Config, X0LayerState, make_default_layer_params
+
+    params = make_default_layer_params(1, 2, 1, 32)[0]
+    params.delta_scale = 0.0
+    cfg = X0Config(
+        w_per_layer=[8], k_ep_per_layer=[[5]], k_hh_per_layer=[[5]],
+        sink=4, nov_mode="none", ep_score_mode="nov_only", use_delta=False, use_sharp=False,
+        state_dtype=mx.float32, l2_bits=8, decode_slack=0,
+    )
+    st = X0LayerState(params, 2, 1, 32, W=8, K_ep=[5], K_hh=[5], cfg=cfg, l4_mask=[False])
+    st.t = 30
+    st.ring_pos = mx.arange(22, 30, dtype=mx.int32)  # promoted_end = 22, n_prom = 22 - 4 = 18
+    # Valid distinct positions in [4, 22): {4, 5, 10, 12} (4 total).
+    # Excluded: -1 (invalid), 2 (sink < SINK), 22 (already in ring >= promoted_end), duplicate 10.
+    st.ep_pos[0] = mx.array([4, 10, -1, 2, 22], dtype=mx.int32)
+    st.hh_pos[0] = mx.array([10, 5, 12, -1, -1], dtype=mx.int32)
+    assert st.dropped_kv_tokens_per_group() == [18 - 4]
+
+
+@pytest.mark.parametrize("w_med", [0, 8])
+@pytest.mark.parametrize("seq_len", [12, 20, 48])
+def test_gqa_dropped_kv_layerwise_prefill(tmp_path: Path, w_med: int, seq_len: int):
+    """Independently verify dropped-KV accounting after `prefill_layerwise_l4()` and subsequent decode."""
+    from types import SimpleNamespace
+    from palimpsest.mlx_x0.engine import PalimpsestMLXModel, X0Config, make_default_layer_params
+    from palimpsest.mlx_x0.l4_archive import L4Config
+
+    dim, n_q, n_kv, d_h = 64, 4, 2, 16
+
+    class _LWAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.n_heads = n_q
+            self.n_kv_heads = n_kv
+            self.head_dim = d_h
+            self.scale = d_h ** -0.5
+            self.q_proj = nn.Linear(dim, n_q * d_h, bias=False)
+            self.k_proj = nn.Linear(dim, n_kv * d_h, bias=False)
+            self.v_proj = nn.Linear(dim, n_kv * d_h, bias=False)
+            self.o_proj = nn.Linear(n_q * d_h, dim, bias=False)
+            self.rope = nn.RoPE(d_h)
+
+    class _LWLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(dim)
+            self.self_attn = _LWAttn()
+            self.post_attention_layernorm = nn.RMSNorm(dim)
+            self.mlp = nn.Linear(dim, dim, bias=False)
+
+    class _LWInner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(128, dim)
+            self.layers = [_LWLayer()]
+            self.norm = nn.RMSNorm(dim)
+
+    class _LWModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.args = SimpleNamespace(head_dim=d_h, hidden_size=dim, tie_word_embeddings=True)
+            self.model = _LWInner()
+
+    model = _LWModel()
+    mx.eval(model.parameters())
+    params = make_default_layer_params(1, n_q, n_kv, d_h)
+    params[0].delta_scale = 0.0
+    cfg = X0Config(
+        w_per_layer=[16], w_med=w_med, k_ep_per_layer=[[6, 0]], k_hh_per_layer=[[0, 0]],
+        sink=4, nov_mode="none", ep_score_mode="nov_only", use_delta=False, use_sharp=False,
+        state_dtype=mx.bfloat16, l2_bits=8, decode_slack=4,
+        l4_cfg=L4Config(enabled=True, top_group_frac=0.5, disk_dir=tmp_path / f"lw_{w_med}_{seq_len}"),
+    )
+    wrapped = PalimpsestMLXModel(model, params, cfg)
+    toks = mx.array(np.arange(seq_len, dtype=np.int32)[None, :] % 128)
+    states = wrapped.prefill_layerwise_l4(toks, chunk_q=16)
+    try:
+        st = states[0]
+        assert sum(a is None for a in st.l4_archives) == 1
+        assert st.t == seq_len
+        expected = _oracle_dropped_per_group(st, seq_len)
+        assert st.dropped_kv_tokens_per_group() == expected
+        if seq_len == 48:
+            assert sum(expected) > 0
+        else:
+            assert sum(expected) == 0
+        # Advance six decode steps; long prompts cross the decode-slack eviction boundary.
+        for i in range(6):
+            wrapped.forward_chunk(mx.array([[i % 128]], dtype=mx.int32), states, return_logits=False)
+            expected_t = seq_len + i + 1
+            assert st.t == expected_t
+            assert st.dropped_kv_tokens_per_group() == _oracle_dropped_per_group(st, expected_t)
+    finally:
+        wrapped.close_l4(states)
+
+
+def test_gqa_dropped_kv_deepcopy_isolation(tmp_path: Path):
+    """Advancing a deepcopied cache fork must not alter the original's dropped-KV count."""
+    import copy
+
+    orig = HorizonGQACache(
+        4, 2, 32, hot_window=16, sink=4, k_ep=8, l4_mask=[True, False],
+        disk_dir=tmp_path / "fork_iso", state_dtype=mx.float32,
+    )
+    fork = None
+    try:
+        q = mx.random.normal((4, 48, 32))
+        k = mx.random.normal((2, 48, 32))
+        v = mx.random.normal((2, 48, 32))
+        mx.eval(orig.layer_state.forward_chunk(q, k, q, k, v), *orig.layer_state.eval_tensors())
+        before = orig.dropped_kv_tokens()
+        assert before == 48 - 4 - 16 - 8
+
+        fork = copy.deepcopy(orig)
+        mx.eval(
+            fork.layer_state.forward_chunk(q[:, :16], k[:, :16], q[:, :16], k[:, :16], v[:, :16]),
+            *fork.layer_state.eval_tensors(),
+        )
+        assert orig.dropped_kv_tokens() == before
+        assert fork.dropped_kv_tokens() == before + 16
+    finally:
+        if fork is not None:
+            fork.close()
+        orig.close()
+
+
+def test_cache_stats_non_gqa_and_mixed_caches():
+    """HorizonMLACache reports 0/0, and unrelated caches with noncallable attributes never crash."""
+    class _DummyWithIntAttrs:
+        offset = 10
+        nbytes = 128
+        dropped_kv_tokens = 7
+        unarchived_kv_groups = 3
+
+    class _DummyHorizonWithIntAttrs:
+        offset = 10
+        dropped_kv_tokens = 99
+        unarchived_kv_groups = 5
+
+        def gpu_kv_bytes(self) -> int:
+            return 64
+
+        def host_bytes(self) -> int:
+            return 0
+
+        def disk_bytes(self) -> int:
+            return 0
+
+    mla_c = HorizonMLACache(kv_lora_rank=32, qk_rope_head_dim=16, sink=4, hot_window=16, disk_path=None)
+    try:
+        mla_c.update(mx.random.normal((40, 32)), mx.random.normal((40, 16)))
+        st = cache_stats([mla_c, _DummyWithIntAttrs(), _DummyHorizonWithIntAttrs()])
+        assert st["dropped_kv_tokens"] == 0
+        assert st["unarchived_kv_groups"] == 0
+    finally:
+        close_cache([mla_c])
+
+
+def test_l4_frac_cli_help_and_telemetry():
+    """Check CLI default=0.50, `--l4-frac` help across subcommands, docstrings, and telemetry helper."""
+    from horizonkv.cli import _dropped_kv_suffix, build_parser
+
+    assert "permanently discard" in (attach.__doc__ or "")
+    assert "l4_frac=1.0" in (attach.__doc__ or "")
+    assert "KV entries, not distinct input tokens" in (cache_stats.__doc__ or "")
+    assert "Does not verify the integrity" in (cache_stats.__doc__ or "")
+
+    parser = build_parser()
+    sub_choices = next(a for a in parser._actions if a.dest == "command").choices
+    for sub in ("run", "chat", "serve", "wrap"):
+        l4_action = next(a for a in sub_choices[sub]._actions if a.dest == "l4_frac")
+        assert l4_action.default == 0.50
+        help_text = l4_action.help or ""
+        assert "(layer, KV group)" in help_text
+        assert "permanently discard" in help_text
+        assert "1.0" in help_text
+
+    assert _dropped_kv_suffix({"dropped_kv_tokens": 0}) == ""
+    assert _dropped_kv_suffix({}) == ""
+    assert _dropped_kv_suffix({"dropped_kv_tokens": 425472}) == " | Dropped GQA KV entries (cache total): 425,472"

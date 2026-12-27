@@ -14,7 +14,7 @@ Environment variables:
   HKV_NVME_DIR         Directory for O(T) NVMe Direct-I/O L4 cold archives (macOS F_NOCACHE / Linux POSIX_FADV_DONTNEED).
   HKV_HOT_WINDOW       L1_hot GPU window size (default: 512).
   HKV_L2_SLOTS         Per-group int8 L2 episodic slots for GQA models (default: 256).
-  HKV_L4_FRAC          Fraction of GQA KV groups enabled for L4 cold paging (default: 0.50).
+  HKV_L4_FRAC          Fraction of GQA (layer, KV group) pairs enabled for L4 cold paging (default: 0.50; unarchived pairs permanently discard KV entries evicted past L1/L2; set 1.0 for full L4 coverage).
   HKV_REFRESH_INTERVAL Decode working-set refresh cadence (default: 16).
   HKV_HEAD_PROFILES    Optional path to tomography head_profiles.json for GQA compilation.
   HKV_ENCRYPT_L4       Set to `1` / `true` to enable AES-256-GCM AEAD encryption + crypto-shredding on NVMe L4.
