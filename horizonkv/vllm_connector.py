@@ -67,6 +67,7 @@ import struct
 import sys
 import threading
 import time
+import atexit
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
@@ -466,6 +467,89 @@ _ACTIVE_READER_LOCK = threading.Lock()
 _ACTIVE_READER_COUNTS: dict[Path, int] = {}
 _DEFERRED_UNLINK_DIRS: set[Path] = set()
 
+# --- Windows deferred-cleanup machinery -------------------------------------
+# Windows has no POSIX "unlink an open file" semantics: a directory (or file)
+# holding an open handle cannot be deleted or renamed until every handle closes.
+# `shutil.rmtree(..., ignore_errors=True)` therefore silently leaves residue.
+# We register the directory for deferred reaping and, once the last reader
+# releases its pin (or a tracked NVMe FD closes), retry the removal. An atexit
+# hook is a last-resort backstop for sessions that outlive explicit release.
+DeferredCleanupHandle = None  # set below once the torch_mla hook is wired
+_DEFERRED_CLEANUP_HOOK_WIRED = False
+
+
+def _register_deferred_cleanup(session_dir: Path) -> None:
+    """Mark `session_dir` for reaping once no reader/reader-pin holds it.
+
+    On Windows this also schedules a retry whenever a tracked NVMe FD belonging
+    to the directory closes (see `_on_nvme_fd_closed`), because the directory
+    may still contain open handles even after the reader pin is released.
+    """
+    resolved = session_dir.resolve()
+    with _ACTIVE_READER_LOCK:
+        _DEFERRED_UNLINK_DIRS.add(resolved)
+
+
+def _on_nvme_fd_closed(path: str) -> None:
+    """torch_mla `_close_tracked` hook: retry deferred cleanup if `path` lives
+    under a directory awaiting reaping and no reader still pins it."""
+    if not _DEFERRED_UNLINK_DIRS:
+        return
+    try:
+        parent = Path(path).resolve().parent
+    except OSError:
+        return
+    with _ACTIVE_READER_LOCK:
+        if parent not in _DEFERRED_UNLINK_DIRS:
+            return
+        if _ACTIVE_READER_COUNTS.get(parent, 0) > 0:
+            return
+    _try_unlink_superseded_dir(parent)
+
+
+def _install_deferred_cleanup_hook() -> None:
+    """Wire the torch_mla FD-close hook once, and register an atexit backstop."""
+    global _DEFERRED_CLEANUP_HOOK_WIRED
+    if _DEFERRED_CLEANUP_HOOK_WIRED:
+        return
+    _DEFERRED_CLEANUP_HOOK_WIRED = True
+    try:
+        import horizonkv.torch_mla as _t
+
+        def _hook(fd: int) -> None:
+            with _t._FD_PATHS_LOCK:
+                path = _t._FD_PATHS.get(fd)
+            if path is not None:
+                _on_nvme_fd_closed(path)
+
+        _orig_close_tracked = _t._close_tracked
+
+        def _close_tracked_with_retry(fd: int) -> None:
+            # Resolve fd -> path BEFORE the original close drops the tracking
+            # entry, then close the handle, then retry deferred cleanup so the
+            # directory is only reaped once its handle is actually released.
+            with _t._FD_PATHS_LOCK:
+                path = _t._FD_PATHS.get(fd)
+            _orig_close_tracked(fd)
+            if path is not None:
+                _on_nvme_fd_closed(path)
+
+        _t._close_tracked = _close_tracked_with_retry
+    except Exception:
+        pass
+
+    def _atexit_reap() -> None:
+        with _ACTIVE_READER_LOCK:
+            pending = list(_DEFERRED_UNLINK_DIRS)
+        for d in pending:
+            try:
+                if d.exists():
+                    shutil.rmtree(d, ignore_errors=True)
+            except Exception:
+                pass
+
+    atexit.register(_atexit_reap)
+
 
 def _acquire_reader_pin(session_dir: Path) -> Optional[int]:
     """Pin `session_dir` so superseded/evicted cleanup never unlinks live reader files.
@@ -604,7 +688,27 @@ def _try_unlink_superseded_dir(session_dir: Path) -> bool:
                 _DEFERRED_UNLINK_DIRS.add(resolved)
                 return False
             _DEFERRED_UNLINK_DIRS.discard(resolved)
+        # Windows: release the .reader.lock handle BEFORE rmtree, because
+        # Windows cannot delete a file that still has an open handle (POSIX
+        # can). Without this, rmtree silently leaves `.reader.lock` behind.
+        if _IS_WINDOWS and lock_fd is not None:
+            try:
+                _flock(lock_fd, LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            lock_fd = None
         shutil.rmtree(resolved, ignore_errors=True)
+        # Windows: the directory may still hold open handles (no POSIX
+        # open-file unlink semantics), so rmtree silently leaves residue.
+        # Re-register for deferred reaping; the torch_mla FD-close hook and
+        # the atexit backstop retry once every handle is released.
+        if _IS_WINDOWS and resolved.exists():
+            _register_deferred_cleanup(resolved)
+            return False
         parent = resolved.parent
         if parent.name == "sessions" and parent.is_dir():
             try:
@@ -623,6 +727,10 @@ def _try_unlink_superseded_dir(session_dir: Path) -> bool:
                 os.close(lock_fd)
             except OSError:
                 pass
+
+
+# Wire the Windows deferred-cleanup machinery once at import time.
+_install_deferred_cleanup_hook()
 
 
 # ---------------------------------------------------------------------------
