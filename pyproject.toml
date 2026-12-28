@@ -25,6 +25,7 @@ dev = [
 ]
 cuda = [
     "torch>=2.2.0",
+    "ninja>=1.11.0",
 ]
 crypto = [
     "cryptography>=41.0",

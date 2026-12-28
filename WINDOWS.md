@@ -45,25 +45,25 @@ Optional extras:
 
 ```powershell
 python -m pip install -e ".[dev]"      # pytest + cryptography
-python -m pip install -e ".[cuda]"     # torch (CPU-only build from PyPI is fine for CPU tests)
+python -m pip install -e ".[cuda]"     # torch + ninja (ninja is required to build the native CUDA extension)
 ```
 
 Note: the `hkv` CLI's `attach()` entry point targets Apple Silicon MLX and is
 not usable on Windows; the CLI itself imports and runs, while MLX execution
-requires Apple Silicon.
+requires Apple Silicon. `hkv run` / `hkv chat` detect the missing MLX backend
+and print a pointer to the PyTorch/CUDA path instead of crashing.
 
 ## Running the tests
 
 ```powershell
-python -m pytest tests/ -q `
-  --ignore=tests/test_audit_regressions.py
+python -m pytest tests/ -q
 ```
 
-`tests/test_audit_regressions.py` imports `mlx` transitively and is an
-Apple-Silicon-only test target (all MLX-only test modules now skip cleanly via
-`pytest.importorskip("mlx")`). `tests/test_vllm_connector.py` runs on Windows
-(2 tests skip via `@pytest.mark.skipif`, see below). `tests/test_direct_io.py`
-skips automatically on Windows when `os.pread`/`os.pwrite` are absent.
+All MLX-only test modules skip cleanly on Windows via `pytest.importorskip
+("mlx")` — no `--ignore` flags are needed. `tests/test_vllm_connector.py` runs
+on Windows (2 tests skip via `@pytest.mark.skipif`, see below).
+`tests/test_direct_io.py` runs on Windows too (DirectIOFile has a Windows
+binary-I/O emulation; see PR #43).
 
 For native CUDA FlashDecode kernel tests (`tests/test_flash_decode_cuda.py`),
 install `ninja` (`pip install ninja`) and launch from an MSVC developer prompt
