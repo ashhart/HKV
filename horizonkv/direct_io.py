@@ -32,7 +32,10 @@ __all__ = [
 SECTOR_SIZE = 4096
 _IS_LINUX = sys.platform.startswith("linux")
 _IS_DARWIN = sys.platform == "darwin"
+_IS_WINDOWS = sys.platform == "win32"
 _O_DIRECT = getattr(os, "O_DIRECT", 0)
+# Windows: os.open defaults to text mode; binary records must carry O_BINARY.
+_O_BIN = getattr(os, "O_BINARY", 0)
 _F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48) if fcntl is not None else 48
 _HAS_FADVISE = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
 _UNSUPPORTED_ODIRECT_ERRNOS = frozenset({errno.EINVAL, errno.EOPNOTSUPP, errno.EPERM})
@@ -126,6 +129,8 @@ class DirectIOFile:
         flags = os.O_RDONLY if read_only else (os.O_RDWR | os.O_CREAT)
         if truncate and not read_only:
             flags |= os.O_TRUNC
+        # Windows: binary records must not go through text-mode translation.
+        flags |= _O_BIN
 
         if use_o_direct and _IS_LINUX and _O_DIRECT:
             try:
@@ -256,6 +261,26 @@ class DirectIOFile:
             buf.close()
 
     def _pread_buffered(self, size: int, offset: int, drop_cache: bool) -> bytes:
+        if _IS_WINDOWS:
+            # No os.pread on Windows, and os.dup shares the file offset with the
+            # original fd (a concurrent lseek would race). Reopen an independent
+            # handle per call; O_BINARY keeps raw bytes intact.
+            r_fd = os.open(str(self.path), os.O_RDONLY | _O_BIN)
+            try:
+                os.lseek(r_fd, offset, os.SEEK_SET)
+                chunks: list[bytes] = []
+                got = 0
+                while got < size:
+                    chunk = os.read(r_fd, size - got)
+                    if not chunk:
+                        raise EOFError(
+                            f"Unexpected EOF reading {size} bytes at offset {offset} (got {got})"
+                        )
+                    chunks.append(chunk)
+                    got += len(chunk)
+            finally:
+                os.close(r_fd)
+            return chunks[0] if len(chunks) == 1 else b"".join(chunks)
         chunks: list[bytes] = []
         got = 0
         while got < size:
@@ -298,6 +323,23 @@ class DirectIOFile:
 
     def _pwrite_buffered(self, mv: memoryview, offset: int, drop_cache: bool) -> int:
         total = len(mv)
+        if _IS_WINDOWS:
+            # No os.pwrite on Windows, and os.dup shares the file offset with the
+            # original fd (a concurrent lseek would race). Reopen an independent
+            # handle per call; O_BINARY keeps raw bytes intact.
+            w_fd = os.open(str(self.path), os.O_RDWR | _O_BIN)
+            try:
+                os.lseek(w_fd, offset, os.SEEK_SET)
+                written = 0
+                while written < total:
+                    n = os.write(w_fd, mv[written:])
+                    if n <= 0:
+                        raise OSError(f"Short pwrite at offset {offset + written}")
+                    written += n
+            finally:
+                os.close(w_fd)
+            self._logical_size = max(self._logical_size, offset + total)
+            return total
         written = 0
         while written < total:
             n = os.pwrite(self._fd, mv[written:], offset + written)
