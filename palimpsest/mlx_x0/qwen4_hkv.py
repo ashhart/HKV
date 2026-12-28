@@ -3775,6 +3775,7 @@ def save_qwen4_session(
                     "hot_window": int(c.hot_window),
                     "refresh_interval": int(c.refresh_interval),
                     "refresh_phase": int(c.refresh_phase),
+                    "flush_phase": int(c.flush_phase),
                     "async_prefetch": bool(c.async_prefetch),
                     "dtype": str(c.dtype),
                     "dec_max_pos": int(c._dec_max_pos),
@@ -4047,8 +4048,14 @@ def load_qwen4_session(
                     dp = _resolve_qwen4_session_relpath(sdir, str(lm["rel_disk_prefix"]))
                     saved_ri = int(lm.get("refresh_interval", 32))
                     eff_ri = saved_ri if refresh_interval is None else max(1, int(refresh_interval))
-                    phase_j = (full_j * eff_ri) // max(1, n_full)
-                    flush_j = full_j
+                    # Preserve execution-order phase staggering across save/load. Legacy manifests
+                    # (no saved phases) fall back to recomputing from the slot index.
+                    if "flush_phase" in lm:
+                        flush_j = int(lm["flush_phase"])
+                        refresh_j = int(lm.get("refresh_phase", flush_j))
+                    else:
+                        refresh_j = (full_j * eff_ri) // max(1, n_full)
+                        flush_j = full_j
                     full_j += 1
                     dt_s = lm.get("dtype", "bfloat16")
                     dt_mx = mx.bfloat16 if "bfloat16" in dt_s else (mx.float16 if "float16" in dt_s else mx.float32)
@@ -4067,7 +4074,7 @@ def load_qwen4_session(
                         refresh_interval=eff_ri,
                         dtype=dt_mx,
                         unlink_on_close=False,
-                        refresh_phase=phase_j,
+                        refresh_phase=refresh_j,
                         flush_phase=flush_j,
                         async_prefetch=eff_async,
                         _session_cipher=sc,

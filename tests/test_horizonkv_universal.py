@@ -722,10 +722,85 @@ def test_qwen4_lru_deepcopy_and_self_contained_session(tmp_path: Path):
                 x.close()
 
 
-# ---------------------------------------------------------------------------
-# Test 4: Adversarial Audit P0/P1 Regressions across MLA, GQA, Attach, CLI,
-#         Dynamic Exports, and Lazy Sitehook
-# ---------------------------------------------------------------------------
+def test_qwen4_session_preserves_execution_order_phases(tmp_path: Path):
+    """Regression: save_qwen4_session/load_qwen4_session must round-trip refresh_phase AND flush_phase.
+
+    Models with non-sequential execution orders (looped-depth transformers where Pass-2 layers
+    interleave base layers) assign non-slot-ordered phases at build time. Reloading must restore
+    those exact phases instead of recomputing them from the manifest slot index. Legacy manifests
+    without saved phases must still fall back to slot-index recomputation (backwards compatible).
+    """
+    import shutil
+    from horizonkv.attach import _ensure_qwen4_cache_compat
+    from palimpsest.mlx_x0.qwen4_hkv import (
+        HorizonQwen4LayerCache,
+        load_qwen4_session,
+        save_qwen4_session,
+    )
+
+    _ensure_qwen4_cache_compat()
+    src_dir = tmp_path / "phase_scratch"
+    src_dir.mkdir()
+    # Build caches with deliberately non-slot-ordered phases (looped-depth execution order).
+    # Slot order 0,1,2 gets phases 2,0,1 and flush phases 2,0,1.
+    phase_plan = [(2, 2), (0, 0), (1, 1)]
+    caches = []
+    for j, (rp, fp) in enumerate(phase_plan):
+        c = HorizonQwen4LayerCache(
+            n_kv_heads=2, head_dim=32, idx_dim=16, compress_ratio=4,
+            disk_path=src_dir / f"L{j:02d}", hot_window=16, refresh_interval=19,
+            refresh_phase=rp, flush_phase=fp,
+        )
+        caches.append(c)
+    try:
+        k = mx.ones((1, 2, 16, 32), dtype=mx.bfloat16) * 1.25
+        v = mx.ones((1, 2, 16, 32), dtype=mx.bfloat16) * -0.75
+        idx = mx.ones((1, 4, 16), dtype=mx.bfloat16) * 0.5
+        for c in caches:
+            c.append_blocks(k, v, idx)
+            c.update_hot(k, v, 16)
+            c.offset = 16
+        sess = save_qwen4_session(caches, tmp_path / "phase_session", model_id="test/qwen4-phases")
+        # The manifest must carry both phases per layer.
+        import json
+        meta = json.loads((sess / "meta.json").read_text())
+        saved = {int(lm["layer_idx"]): lm for lm in meta["layers"] if lm["type"] == "hkv_full_attn"}
+        assert [saved[j]["refresh_phase"] for j in range(3)] == [2, 0, 1]
+        assert [saved[j]["flush_phase"] for j in range(3)] == [2, 0, 1]
+    finally:
+        for c in caches:
+            c.close()
+    shutil.rmtree(src_dir)
+
+    reloaded = load_qwen4_session(sess, expected_model_id="test/qwen4-phases")
+    try:
+        # Non-slot-ordered phases must survive the round trip.
+        assert [c.refresh_phase for c in reloaded] == [2, 0, 1]
+        assert [c.flush_phase for c in reloaded] == [2, 0, 1]
+    finally:
+        for x in reloaded:
+            if hasattr(x, "close"):
+                x.close()
+
+    # Legacy manifest (no saved phases) still falls back to slot-index recomputation.
+    import json
+    meta_path = sess / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    for lm in meta["layers"]:
+        lm.pop("refresh_phase", None)
+        lm.pop("flush_phase", None)
+    meta_path.write_text(json.dumps(meta))
+    reloaded2 = load_qwen4_session(sess, expected_model_id="test/qwen4-phases")
+    try:
+        n = sum(1 for lm in meta["layers"] if lm["type"] == "hkv_full_attn")
+        eff_ri = 19
+        expected = [(j * eff_ri) // max(1, n) for j in range(n)]
+        assert [c.refresh_phase for c in reloaded2] == expected
+        assert [c.flush_phase for c in reloaded2] == list(range(n))
+    finally:
+        for x in reloaded2:
+            if hasattr(x, "close"):
+                x.close()
 
 
 def test_p0_3_gqa_deepcopy_unordered_disk_l4_and_isolated_state(tmp_path: Path):
