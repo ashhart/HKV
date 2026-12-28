@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 
 import pytest
 
@@ -11,6 +12,22 @@ torch = pytest.importorskip("torch")
 from horizonkv.flash_decode_cuda import (  # noqa: E402
     flash_decode_int8_cuda,
     has_native_flash_decode_ext,
+)
+
+# The native HIP/CUDA extension needs a full toolchain (Ninja + a host C++ compiler +
+# the CUDA/HIP toolkit). Without it the library itself gracefully falls back to the
+# PyTorch reference, but these GPU parity tests assert on the *native* path — so they
+# should skip (not fail) when the extension cannot be built. Set
+# HKV_REQUIRE_NATIVE_FLASH_DECODE=1 to turn the skip back into a hard failure.
+_native_ext_available = torch.cuda.is_available() and has_native_flash_decode_ext()
+_requires_native = os.environ.get("HKV_REQUIRE_NATIVE_FLASH_DECODE") == "1"
+_skip_native = pytest.mark.skipif(
+    not _native_ext_available and not _requires_native,
+    reason=(
+        "Native HIP/CUDA FlashDecode extension unavailable (needs Ninja + host C++ "
+        "compiler + CUDA/HIP toolkit); set HKV_REQUIRE_NATIVE_FLASH_DECODE=1 to "
+        "require it instead of skipping."
+    ),
 )
 
 
@@ -56,6 +73,7 @@ def test_flash_decode_int8_cpu_fallback(n_q: int, n_kv: int, n_active: int, head
     torch.testing.assert_close(out.to(torch.float64), ref, rtol=1e-4, atol=1e-5)
 
 
+@_skip_native
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA/ROCm GPU available")
 @pytest.mark.parametrize(
     "n_q,n_kv,n_active,split_k",
@@ -92,6 +110,7 @@ def test_flash_decode_int8_gpu_native_matches_fp64(
     torch.testing.assert_close(out.to(torch.float64), ref, rtol=1e-3, atol=1e-4)
 
 
+@_skip_native
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA/ROCm GPU available")
 def test_flash_decode_int8_gpu_misaligned_views() -> None:
     assert has_native_flash_decode_ext()
