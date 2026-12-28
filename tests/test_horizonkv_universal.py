@@ -3510,3 +3510,110 @@ def test_issue30_gqa_l4_cumulative_causal_multifact_decode_seed(tmp_path: Path, 
         arch.close()
 
 
+def test_qwen4_layer_cache_state_property_direct():
+    """HorizonQwen4LayerCache exposes `.state` natively without requiring attach() monkey-patching."""
+    from palimpsest.mlx_x0.qwen4_hkv import HorizonQwen4LayerCache
+
+    assert isinstance(HorizonQwen4LayerCache.__dict__.get("state"), property)
+    c = HorizonQwen4LayerCache(n_kv_heads=2, head_dim=16, idx_dim=8, compress_ratio=4, hot_window=16)
+    assert c.state == []
+    k = mx.zeros((1, 2, 4, 16), dtype=mx.bfloat16)
+    v = mx.ones((1, 2, 4, 16), dtype=mx.bfloat16)
+    c.hot_k = k
+    c.hot_v = v
+    assert len(c.state) == 2
+    assert c.state[0] is k and c.state[1] is v
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_qwen4_session_preserves_custom_phases_and_legacy_fallback(tmp_path: Path, encrypted: bool):
+    """save_qwen4_session / load_qwen4_session preserve non-sequential execution-order phases."""
+    import json
+    from horizonkv.crypto import L4SessionCipher, generate_l4_key
+    from palimpsest.mlx_x0.qwen4_hkv import (
+        HorizonQwen4LayerCache,
+        close_qwen4_cache,
+        load_qwen4_session,
+        save_qwen4_session,
+    )
+
+    live_dir = tmp_path / "live"
+    live_dir.mkdir()
+    key = generate_l4_key() if encrypted else None
+    sc = L4SessionCipher(master_key=key) if encrypted else None
+    custom_flush = [0, 2, 1]
+    custom_refresh = [0, 8, 4]
+    caches = []
+    try:
+        for i, (fp, rp) in enumerate(zip(custom_flush, custom_refresh)):
+            c = HorizonQwen4LayerCache(
+                n_kv_heads=1,
+                head_dim=16,
+                idx_dim=8,
+                compress_ratio=4,
+                disk_path=live_dir / f"L{i:02d}",
+                hot_window=16,
+                refresh_interval=12,
+                refresh_phase=rp,
+                flush_phase=fp,
+                _session_cipher=sc,
+                _layer_cipher=sc.for_layer(i) if sc is not None else None,
+            )
+            c.append_blocks(
+                mx.zeros((1, 1, 16, 16), dtype=mx.bfloat16),
+                mx.zeros((1, 1, 16, 16), dtype=mx.bfloat16),
+                mx.zeros((1, 4, 8), dtype=mx.bfloat16),
+            )
+            c.offset = 16
+            caches.append(c)
+
+        sess_dir = tmp_path / "sess"
+        save_qwen4_session(caches, sess_dir, model_id="test/qwen4-loop", encryption_key=key)
+    finally:
+        if sc is not None:
+            sc.release()
+        close_qwen4_cache(caches)
+
+    # 1. Default reload preserves exact non-sequential flush_phase and refresh_phase
+    reloaded = load_qwen4_session(
+        sess_dir,
+        expected_model_id="test/qwen4-loop",
+        encryption_key=key,
+        require_encryption=encrypted,
+    )
+    try:
+        assert [c.flush_phase for c in reloaded] == custom_flush
+        assert [c.refresh_phase for c in reloaded] == custom_refresh
+    finally:
+        close_qwen4_cache(reloaded)
+
+    # 2. Overriding refresh_interval scales refresh_phase by preserved execution rank (flush_phase)
+    rescaled = load_qwen4_session(
+        sess_dir,
+        refresh_interval=15,
+        expected_model_id="test/qwen4-loop",
+        encryption_key=key,
+        require_encryption=encrypted,
+    )
+    try:
+        assert [c.flush_phase for c in rescaled] == custom_flush
+        assert [c.refresh_phase for c in rescaled] == [0, 10, 5]
+    finally:
+        close_qwen4_cache(rescaled)
+
+    # 3. Legacy plaintext manifest missing both phase keys falls back cleanly to slot order
+    if not encrypted:
+        mpath = sess_dir / "meta.json"
+        meta = json.loads(mpath.read_text(encoding="utf-8"))
+        for lm in meta["layers"]:
+            lm.pop("flush_phase", None)
+            lm.pop("refresh_phase", None)
+        mpath.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        legacy = load_qwen4_session(sess_dir, expected_model_id="test/qwen4-loop")
+        try:
+            assert [c.flush_phase for c in legacy] == [0, 1, 2]
+            assert [c.refresh_phase for c in legacy] == [0, 4, 8]
+        finally:
+            close_qwen4_cache(legacy)
+
+

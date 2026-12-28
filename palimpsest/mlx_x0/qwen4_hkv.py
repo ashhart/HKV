@@ -541,6 +541,22 @@ class HorizonQwen4LayerCache:
         return "causal"
 
     @property
+    def state(self) -> list[mx.array]:
+        return [
+            x
+            for x in (
+                self.hot_k,
+                self.hot_v,
+                self.kv_tail_k,
+                self.kv_tail_v,
+                self.idx_tail,
+                self._dec_k,
+                self._dec_v,
+            )
+            if x is not None
+        ]
+
+    @property
     def nbytes(self) -> int:
         return self.gpu_kv_bytes() + self.host_bytes()
 
@@ -3775,6 +3791,7 @@ def save_qwen4_session(
                     "hot_window": int(c.hot_window),
                     "refresh_interval": int(c.refresh_interval),
                     "refresh_phase": int(c.refresh_phase),
+                    "flush_phase": int(c.flush_phase),
                     "async_prefetch": bool(c.async_prefetch),
                     "dtype": str(c.dtype),
                     "dec_max_pos": int(c._dec_max_pos),
@@ -4047,8 +4064,11 @@ def load_qwen4_session(
                     dp = _resolve_qwen4_session_relpath(sdir, str(lm["rel_disk_prefix"]))
                     saved_ri = int(lm.get("refresh_interval", 32))
                     eff_ri = saved_ri if refresh_interval is None else max(1, int(refresh_interval))
-                    phase_j = (full_j * eff_ri) // max(1, n_full)
-                    flush_j = full_j
+                    flush_j = int(lm["flush_phase"]) if "flush_phase" in lm else full_j
+                    if refresh_interval is None and "refresh_phase" in lm:
+                        phase_j = int(lm["refresh_phase"])
+                    else:
+                        phase_j = (flush_j * eff_ri) // max(1, n_full)
                     full_j += 1
                     dt_s = lm.get("dtype", "bfloat16")
                     dt_mx = mx.bfloat16 if "bfloat16" in dt_s else (mx.float16 if "float16" in dt_s else mx.float32)
