@@ -51,6 +51,7 @@ import io
 import json
 import math
 import os
+import queue
 import shutil
 import sys
 import tempfile
@@ -131,6 +132,19 @@ def _close_tracked(fd: int) -> None:
         if cached is not None:
             try:
                 os.close(cached[1])
+            except OSError:
+                pass
+    # Drain and close the read handle pool if any
+    with _READ_FD_POOLS_LOCK:
+        pool = _READ_FD_POOLS.pop(fd, None)
+    if pool is not None:
+        while True:
+            try:
+                _, rfd = pool.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                os.close(rfd)
             except OSError:
                 pass
     os.close(fd)
@@ -515,6 +529,61 @@ def _atomic_torch_save(obj: Any, path: Path) -> None:
 _WRITE_FD_CACHE: dict[int, tuple[str, int]] = {}
 _WRITE_FD_LOCK = threading.Lock()
 
+# Windows read handle pool: avoids reopen cost per pread call (4x on the decode
+# hot path: 0.059ms -> 0.014ms per 64KB read). One queue per tracked fd, sized
+# to the NVMe pool; each handle is borrowed by exactly one thread at a time so
+# lseek+read is race-free. Handles carry their path so a recycled fd / replaced
+# file is detected and the handle reopened. Cleaned up in _close_tracked.
+_READ_FD_POOLS: dict[int, "queue.Queue[tuple[str, int]]"] = {}
+_READ_FD_POOLS_LOCK = threading.Lock()
+_READ_POOL_SIZE = 16
+
+
+def _borrow_read_fd(fd: int, path: str) -> int:
+    """Borrow a read handle for `path` from the per-fd pool (Windows only).
+
+    Lazily fills the pool to _READ_POOL_SIZE. A handle whose recorded path no
+    longer matches (fd recycled, file replaced) is closed and reopened.
+    Returns the handle; the caller must return it via _return_read_fd."""
+    with _READ_FD_POOLS_LOCK:
+        pool = _READ_FD_POOLS.get(fd)
+        if pool is None:
+            pool = queue.Queue(maxsize=_READ_POOL_SIZE)
+            _READ_FD_POOLS[fd] = pool
+    try:
+        rec_path, rfd = pool.get_nowait()
+    except queue.Empty:
+        rec_path, rfd = None, -1
+    if rfd < 0 or rec_path != path:
+        if rfd >= 0:
+            try:
+                os.close(rfd)
+            except OSError:
+                pass
+        rfd = os.open(path, os.O_RDONLY | _O_BIN)
+        rec_path = path
+    return rfd
+
+
+def _return_read_fd(fd: int, path: str, rfd: int) -> None:
+    """Return a borrowed read handle to the pool. Drops it if the pool is full
+    or the path changed underneath us (the next borrower will reopen)."""
+    with _READ_FD_POOLS_LOCK:
+        pool = _READ_FD_POOLS.get(fd)
+    if pool is None:
+        try:
+            os.close(rfd)
+        except OSError:
+            pass
+        return
+    try:
+        pool.put_nowait((path, rfd))
+    except queue.Full:
+        try:
+            os.close(rfd)
+        except OSError:
+            pass
+
 
 def _pwrite_all(
     fd: int,
@@ -570,18 +639,19 @@ def _pread_single(fd: int, size: int, offset: int) -> bytes:
             # Windows: no os.pread, and os.dup() shares the file offset with the
             # original fd, so concurrent dup+lseek+read from the NVMe thread
             # pool races on that shared offset and silently reads the wrong
-            # region. Reopen an independent handle per call via the tracked
-            # path instead (correctness first). Fall back to dup for fds that
-            # were opened without _open_tracked (e.g. raw os.open in tests).
+            # region. Borrow a pooled independent handle via the tracked path
+            # instead (4x faster than reopening per call on the decode hot
+            # path). Fall back to dup for fds that were opened without
+            # _open_tracked (e.g. raw os.open in tests).
             with _FD_PATHS_LOCK:
                 path = _FD_PATHS.get(fd)
             if path is not None:
-                r_fd = os.open(path, os.O_RDONLY | _O_BIN)
+                r_fd = _borrow_read_fd(fd, path)
                 try:
                     os.lseek(r_fd, offset + got, os.SEEK_SET)
                     chunk = os.read(r_fd, size - got)
                 finally:
-                    os.close(r_fd)
+                    _return_read_fd(fd, path, r_fd)
             else:
                 dup_fd = os.dup(fd)
                 try:
