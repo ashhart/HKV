@@ -28,6 +28,10 @@ from horizonkv.native import (
 
 DEFAULT_WHT_SEED = 0x484B565F57485431  # "HKV_WHT1"
 DEFAULT_QJL_SEED = 0x484B565F514A4C31  # "HKV_QJL1"
+# Windows: raw os.read/os.write without O_BINARY translate \n -> \r\n and truncate
+# at the first 0x1a (EOF) byte, silently corrupting binary block records. Same
+# guard as torch_mla._O_BIN.
+_O_BIN = getattr(os, "O_BINARY", 0)
 
 LLOYD_2BIT = np.array([-1.5104176, -0.4527800, 0.4527800, 1.5104176], dtype=np.float32)
 THRESH_2BIT = np.array([-0.9815988, 0.0, 0.9815988], dtype=np.float32)
@@ -559,7 +563,7 @@ class HorizonWHTColdArchive:
         if self.disk_path is not None:
             self.disk_path.parent.mkdir(parents=True, exist_ok=True)
             self._blk_file = Path(f"{self.disk_path}.wht.blk")
-            self._fd = os.open(str(self._blk_file), os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            self._fd = os.open(str(self._blk_file), os.O_CREAT | os.O_RDWR | os.O_TRUNC | _O_BIN, 0o600)
 
         from horizonkv.eps_attention import moment_box_dtype
         from horizonkv.kv_folding import SpanTombstoneRegistry
@@ -576,6 +580,46 @@ class HorizonWHTColdArchive:
         self.n_blocks: int = 0
         self.n_tokens: int = 0
         self.n_folded_tokens: int = 0
+
+    # -- Windows-compatible positional I/O ----------------------------------
+    # ``os.pwrite``/``os.pread`` do not exist on Windows. Reopen an independent
+    # handle per call via the tracked block file (same strategy as
+    # ``torch_mla._pwrite_single``/``_pread_single``): ``os.dup`` shares the file
+    # offset with the original fd, so a concurrent lseek would race. Correctness
+    # first; this store is not on a hot multithreaded NVMe path.
+
+    def _pwrite_at(self, data: bytes, offset: int) -> None:
+        if hasattr(os, "pwrite"):
+            os.pwrite(self._fd, data, offset)
+            return
+        assert self._blk_file is not None
+        w_fd = os.open(str(self._blk_file), os.O_RDWR | _O_BIN)
+        try:
+            os.lseek(w_fd, offset, os.SEEK_SET)
+            os.write(w_fd, data)
+        finally:
+            os.close(w_fd)
+
+    def _pread_at(self, size: int, offset: int) -> bytes:
+        if hasattr(os, "pread"):
+            return os.pread(self._fd, size, offset)
+        assert self._blk_file is not None
+        r_fd = os.open(str(self._blk_file), os.O_RDONLY | _O_BIN)
+        try:
+            os.lseek(r_fd, offset, os.SEEK_SET)
+            chunks: list[bytes] = []
+            got = 0
+            while got < size:
+                chunk = os.read(r_fd, size - got)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                got += len(chunk)
+            if got < size:
+                raise EOFError(f"Unexpected EOF at offset {offset} (got {got} of {size})")
+            return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+        finally:
+            os.close(r_fd)
 
     @property
     def is_disk(self) -> bool:
@@ -647,7 +691,7 @@ class HorizonWHTColdArchive:
 
         bid = self.n_blocks
         if self._fd >= 0:
-            os.pwrite(self._fd, rec, bid * self.blk_record_bytes)
+            self._pwrite_at(rec, bid * self.blk_record_bytes)
         else:
             self._ram_blocks.append(rec)
 
@@ -682,11 +726,11 @@ class HorizonWHTColdArchive:
             return 0
         if self._fd >= 0:
             new_recs = [
-                os.pread(self._fd, self.blk_record_bytes, i * self.blk_record_bytes) for i in live_ids
+                self._pread_at(self.blk_record_bytes, i * self.blk_record_bytes) for i in live_ids
             ]
             os.ftruncate(self._fd, 0)
             for new_i, rec in enumerate(new_recs):
-                os.pwrite(self._fd, rec, new_i * self.blk_record_bytes)
+                self._pwrite_at(rec, new_i * self.blk_record_bytes)
         else:
             self._ram_blocks = [self._ram_blocks[i] for i in live_ids]
         self._boxes = self._boxes[live_ids].copy() if live_ids else np.empty((0,), dtype=self._box_dtype)
@@ -700,7 +744,7 @@ class HorizonWHTColdArchive:
         """Dequantize live tokens of block `bid` back into original (uncentered) float32 space."""
         n_eff = int(self._boxes[bid]["n_tok"])
         if self._fd >= 0:
-            rec = os.pread(self._fd, self.blk_record_bytes, bid * self.blk_record_bytes)
+            rec = self._pread_at(self.blk_record_bytes, bid * self.blk_record_bytes)
         else:
             rec = self._ram_blocks[bid]
         k_raw = rec[: self.blk_k_bytes]
