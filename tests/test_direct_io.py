@@ -14,10 +14,10 @@ from horizonkv.direct_io import (
     supports_o_direct,
 )
 
-pytestmark = pytest.mark.skipif(
-    not (hasattr(os, "pread") and hasattr(os, "pwrite")),
-    reason="POSIX pread/pwrite required for DirectIOFile tests",
-)
+# DirectIOFile.pread/pwrite now work on Windows via an independent-handle
+# emulation (no os.pread/os.pwrite there), so the round-trip, RMW, async
+# prefetch, and EOF tests run everywhere. The O_DIRECT-specific assertions
+# still self-gate via supports_o_direct()/is_o_direct (False on Windows).
 
 
 @pytest.mark.parametrize("use_o_direct", [True, False])
