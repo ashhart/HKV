@@ -409,3 +409,64 @@ def test_radix_cross_instance_pin_and_multi_root_isolation(tmp_path: Path) -> No
         s_a1.close()
         s_a2.close()
         s_b.close()
+
+
+def test_radix_encrypted_node_roundtrip_is_byte_exact(tmp_path: Path) -> None:
+    """Regression (Windows): encrypted `.hkvnode` records must round-trip byte-exact.
+
+    `_atomic_write_bytes` opened the temp file without `O_BINARY`, so on Windows
+    `os.write` ran in text mode and translated every 0x0a byte to 0x0d 0x0a.
+    Encrypted payloads contain 0x0a at random, so records were silently grown on
+    disk and the next read failed the record-length check with
+    "Corrupt .hkvnode record: record length mismatch". This test writes encrypted
+    nodes whose plaintext deliberately contains many 0x0a bytes, then verifies the
+    on-disk record length equals the encoded length and the decrypt round-trip is
+    byte-exact.
+    """
+    fp = compute_model_fingerprint({"arch": "deepseek_v3", "enc": True})
+    schema = {"num_layers": 2, "kv_lora_rank": 64}
+    key = b"\x5a" * 32
+
+    # Plaintext full of 0x0a bytes — maximally sensitive to text-mode translation.
+    kv = b"\x0a" * 1024
+    idx = b"\x0a" * 132
+    rec_state = b"\x0a" * 64
+
+    with RadixColdStore(
+        tmp_path / "enc_radix",
+        page_tokens=8,
+        model_fingerprint=fp,
+        layer_schema=schema,
+        encryption_key=key,
+        require_encryption=True,
+    ) as store:
+        nk = store.put_node(
+            store.root_key,
+            list(range(8)),
+            kv_bytes=kv,
+            index_bytes=idx,
+            recurrent_bytes=rec_state,
+        )
+        node_file = next((tmp_path / "enc_radix").rglob("node.hkvnode"))
+        on_disk = node_file.read_bytes()
+
+        # The record on disk must be exactly what encode produced — no text-mode
+        # growth. Re-encode the same logical node and compare lengths.
+        rec = store.get_node(nk)
+        assert rec.kv_bytes == kv
+        assert rec.index_bytes == idx
+        assert rec.recurrent_bytes == rec_state
+        assert rec.has_index and rec.has_recurrent_snapshot
+
+        # Decoded header lengths must sum to the actual record length (the check
+        # that failed before the O_BINARY fix).
+        from horizonkv.radix import NODE_HEADER_BYTES, _HEADER_STRUCT
+
+        (
+            _magic, _fv, _pt, _nt, _flags, _dp, _pfx, kv_b, idx_b, rec_b, _res,
+            _a, _b, _c,
+        ) = _HEADER_STRUCT.unpack_from(on_disk, 0)
+        assert NODE_HEADER_BYTES + kv_b + idx_b + rec_b == len(on_disk), (
+            f"record-length check would fail: {NODE_HEADER_BYTES}+{kv_b}+{idx_b}+{rec_b} "
+            f"!= {len(on_disk)}"
+        )

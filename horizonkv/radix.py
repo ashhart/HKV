@@ -65,6 +65,10 @@ NODE_HEADER_BYTES = 160
 _HEADER_STRUCT = struct.Struct("<4sIIIIIQQQQQ32s32s32s")
 assert _HEADER_STRUCT.size == NODE_HEADER_BYTES
 
+# Windows: os.write/os.read default to text mode and translate 0x0a <-> 0x0d 0x0a,
+# which corrupts binary records. Same guard as torch_mla._O_BIN / gqa_cache "wb".
+_O_BIN = getattr(os, "O_BINARY", 0)
+
 FLAG_HAS_INDEX = 1 << 0
 FLAG_HAS_RECURRENT = 1 << 1
 FLAG_ENCRYPTED = 1 << 2
@@ -429,7 +433,7 @@ class _FileLock:
 
     def __enter__(self) -> "_FileLock":
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self._path), os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(str(self._path), os.O_CREAT | os.O_RDWR | _O_BIN, 0o600)
         deadline = time.monotonic() + self._timeout_s
         backoff = 0.002
         try:
@@ -474,7 +478,12 @@ class _FileLock:
 def _atomic_write_bytes(dst: Path, data: bytes) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(f".{dst.name}.tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}")
-    fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    # O_BINARY is required on Windows: without it os.write runs in text mode and
+    # translates every 0x0a byte to 0x0d 0x0a, silently growing binary records
+    # (encrypted .hkvnode payloads contain 0x0a bytes at random, corrupting the
+    # record-length check on the next read). Same guard as gqa_cache's "wb" path
+    # and torch_mla._O_BIN.
+    fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC | _O_BIN, 0o600)
     try:
         mv = memoryview(data)
         off = 0
