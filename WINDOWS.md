@@ -113,6 +113,43 @@ POSIX open-file directory unlink semantics. The remaining 24 tests pass on
 Windows 11, and `tests/test_verify_receipts.py` avoids Windows symlink teardown
 races by staging isolated copies instead of repo symlinks.
 
+### Resolved Windows platform gaps (v0.6.0 / v0.7.0 modules, PR #36 / #39 / #40)
+
+A full v0.7.0 suite run on Windows 11 surfaced three more Windows-only defects
+in the newer modules, all now fixed:
+
+1. **`horizonkv/wht_quant.py` — `HorizonWHTColdArchive` binary I/O (PR #36).**
+   The cold block store used bare `os.pwrite` / `os.pread` (which do not exist
+   on Windows) and opened the block file without `O_BINARY`, so `os.read` /
+   `os.write` ran in text mode and truncated binary records at the first `0x1a`
+   byte (a 1088-byte quantized block read back as 276 bytes). Fixed with
+   `_pwrite_at` / `_pread_at` helpers that reopen an independent handle per call
+   (same strategy as `torch_mla`, never `os.dup` + `os.lseek`) and carry
+   `O_BINARY`.
+
+2. **`horizonkv/radix.py` — atomic-write text-mode corruption (PR #40).**
+   `_atomic_write_bytes` opened the temp file without `O_BINARY`, so every
+   `0x0a` byte in an encrypted `.hkvnode` payload was translated to `0x0d 0x0a`
+   on disk, silently growing the record and failing the next read's
+   record-length check (`Corrupt .hkvnode record: record length mismatch`).
+   The sibling helper in `gqa_cache.py` already used binary-safe `open(tmp,
+   "wb")`; `radix.py` was the odd one out. Fixed by adding `O_BINARY` to the
+   atomic-write and `_FileLock` fds.
+
+3. **`tests/test_flash_decode_cuda.py` — GPU parity tests failed without a
+   toolchain (PR #39).** The library falls back to the PyTorch reference when
+   the native extension cannot compile, but the 7 native GPU parity tests
+   asserted on the native path and failed instead of skipping. They now skip
+   with a reason naming the missing toolchain (Ninja + host C++ compiler +
+   CUDA/HIP toolkit); set `HKV_REQUIRE_NATIVE_FLASH_DECODE=1` to keep the old
+   hard-failure behavior for CI that must guarantee the native path.
+
+**Rule of thumb for future contributors:** any `os.open` / `open` that touches
+KV or archive bytes must carry `O_BINARY` on Windows, and any positional I/O
+must not assume `os.pread` / `os.pwrite` exist. The two failure modes are
+silent on write and only surface on read, often as a length or checksum
+mismatch far from the actual bug.
+
 ## Running the CUDA benchmark
 
 ```powershell
