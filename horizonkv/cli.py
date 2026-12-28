@@ -1079,6 +1079,30 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _require_mlx(command: str) -> bool:
+    """Print a clear, actionable message when an MLX-only subcommand runs without mlx.
+
+    On Windows (and any non-Apple-Silicon box) `mlx` is unavailable by design;
+    a bare ``ModuleNotFoundError: No module named 'mlx'`` leaves users guessing.
+    Point them at the platform they *can* use instead. Returns True when mlx is
+    importable, False otherwise.
+    """
+    try:
+        import mlx  # noqa: F401
+        import mlx_lm  # noqa: F401
+        return True
+    except ImportError:
+        print(
+            f"Error: `hkv {command}` requires the Apple Silicon MLX backend (`mlx` + `mlx-lm`), "
+            "which is not available on this platform.\n"
+            "  - On Windows / Linux x86_64, use the PyTorch/CUDA MLA path instead "
+            "(see WINDOWS.md and the `vllm_connector` / `bench_cuda_mla.py` entries in the README).\n"
+            "  - `hkv info` shows which engine adapters are available here.",
+            file=sys.stderr,
+        )
+        return False
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     parser = build_parser()
@@ -1101,8 +1125,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(format_info())
         return 0
     if args.command == "run":
+        if not _require_mlx("run"):
+            return 1
         return _cmd_run(args)
     if args.command == "chat":
+        if not _require_mlx("chat"):
+            return 1
         return _cmd_chat(args)
     if args.command == "wrap":
         return _cmd_wrap(args, args.wrapped_cmd)
