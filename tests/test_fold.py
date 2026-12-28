@@ -1,5 +1,9 @@
 """Tests for the trained fold module (§8)."""
 
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -123,6 +127,65 @@ def test_head_rank_analyzer():
         assert info.total_rank == 32
         assert config.min_rank <= info.effective_rank <= config.max_rank
         assert 0 <= info.compression_ratio <= 1.0
+
+
+_RANK_DEFICIENT_SCRIPT = """
+import numpy as np
+import torch
+from palimpsest.operators.rank_reduce import HeadRankAnalyzer, RankReductionConfig
+
+
+class _Cfg:
+    num_attention_heads = 4
+    num_key_value_heads = 2
+    hidden_size = 128
+
+
+class _Model:
+    config = _Cfg()
+
+
+torch.manual_seed(0)
+cfg = RankReductionConfig(threshold=0.95, min_rank=2, max_rank=64)
+analyzer = HeadRankAnalyzer(_Model(), cfg)
+for T in (100, 257):
+    heads = torch.randn(4, T, 32)
+    heads[0] = torch.tile(heads[0, :, :2], (1, 16))  # rank 2, exactly duplicated columns
+    heads[1] = torch.tile(heads[1, :, :1], (1, 32))  # rank 1
+    heads[2] = 0.0                                   # all-zero head
+    infos = analyzer.analyze_layer(layer=0, head_outputs=heads)
+    assert len(infos) == 4
+    for h, info in enumerate(infos):
+        ref = torch.from_numpy(np.linalg.svd(heads[h].double().numpy(), compute_uv=False))
+        assert torch.isfinite(info.singular_values).all(), (T, h)
+        atol = 1e-4 * max(float(ref.max()), 1e-12)
+        assert torch.allclose(info.singular_values.double(), ref, rtol=1e-4, atol=atol), (T, h)
+    for h in range(3):
+        assert infos[h].effective_rank == cfg.min_rank, (T, h, infos[h].effective_rank)
+    assert cfg.min_rank < infos[3].effective_rank <= infos[3].total_rank
+print("OK")
+"""
+
+
+def test_head_rank_analyzer_exact_rank_deficient_float32_is_finite_and_does_not_abort():
+    """Exactly rank-deficient float32 head outputs must yield finite, correct singular values.
+
+    On some aarch64 PyTorch CPU wheels (NVPL LAPACK) ``torch.linalg.svd`` (with U/Vh) aborts the *whole process*
+    for float32 matrices with exactly duplicated columns (LAPACK ``xerbla``: ``** On entry to SLASCL parameter
+    number 4 had an illegal value`` followed by ``STOP 1``), and ``torch.linalg.svdvals`` silently returns NaN.
+    Run in a subprocess so that a regression is a clean test failure instead of killing the whole pytest session.
+    """
+    repo_root = Path(__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, "-c", _RANK_DEFICIENT_SCRIPT],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert proc.returncode == 0 and proc.stdout.strip().endswith("OK"), (
+        f"rc={proc.returncode}\nstdout={proc.stdout[-800:]}\nstderr={proc.stderr[-800:]}"
+    )
 
 
 def test_compute_head_ranks_from_analysis():

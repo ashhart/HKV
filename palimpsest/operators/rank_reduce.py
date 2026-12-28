@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -43,6 +44,21 @@ class RankReductionConfig:
     min_rank: int = 2
     max_rank: int = 64
     per_layer: bool = True  # Analyze per-layer or globally
+
+
+def _singular_values(head_data: torch.Tensor) -> torch.Tensor:
+    """Singular values (descending) of a ``(T, d_h)`` head-output matrix, as float32 on its device.
+
+    ``torch.linalg.svdvals`` is used first. Some aarch64 PyTorch CPU wheels (NVPL LAPACK) return NaN for exactly
+    rank-deficient input such as duplicated columns (and ``torch.linalg.svd`` with U/Vh even aborts the whole
+    process through LAPACK ``xerbla`` / ``STOP 1``), so a non-finite result is recomputed with NumPy's float64 SVD.
+    """
+    x = head_data.float()
+    s = torch.linalg.svdvals(x)
+    if not bool(torch.isfinite(s).all()):
+        s_np = np.linalg.svd(x.detach().cpu().double().numpy(), compute_uv=False)
+        s = torch.from_numpy(s_np).to(device=x.device, dtype=x.dtype)
+    return s
 
 
 class HeadRankAnalyzer:
@@ -68,7 +84,7 @@ class HeadRankAnalyzer:
         for h in range(self.n_q):
             head_data = head_outputs[h]  # (T, d_h)
             # SVD of the head's output matrix
-            U, S, Vh = torch.linalg.svd(head_data.float(), full_matrices=False)
+            S = _singular_values(head_data)
 
             # Determine effective rank: smallest k such that sum(S[:k]) / sum(S) >= threshold
             total_energy = S.sum()
