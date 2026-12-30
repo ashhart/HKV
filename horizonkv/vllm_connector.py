@@ -52,6 +52,7 @@ Key architectural capabilities:
 from __future__ import annotations
 
 from contextlib import contextmanager
+import concurrent.futures
 import enum
 try:
     import fcntl
@@ -903,6 +904,9 @@ class HorizonKVConnectorConfig:
     vllm_block_size: int = 16
     prefix_chunk_size: int = 16
     async_load: bool = False
+    async_save: bool = False
+    load_workers: int = 4
+    use_o_direct: bool | str = False
     evict_box_page_cache: bool = True
     sbox_size: int = 8
     box_index_mode: Optional[str] = None
@@ -934,6 +938,23 @@ class HorizonKVConnectorConfig:
         self.refresh_interval = max(1, int(self.refresh_interval))
         self.vllm_block_size = int(self.vllm_block_size)
         self.prefix_chunk_size = int(self.prefix_chunk_size)
+        self.async_load = bool(self.async_load)
+        self.async_save = bool(self.async_save)
+        self.load_workers = max(1, int(self.load_workers))
+        if isinstance(self.use_o_direct, str):
+            low_dio = self.use_o_direct.strip().lower()
+            if low_dio == "auto":
+                self.use_o_direct = "auto"
+            elif low_dio in ("true", "1", "yes"):
+                self.use_o_direct = True
+            elif low_dio in ("false", "0", "no"):
+                self.use_o_direct = False
+            else:
+                raise ValueError(
+                    f"use_o_direct must be False, True, or 'auto', got {self.use_o_direct!r}"
+                )
+        else:
+            self.use_o_direct = bool(self.use_o_direct)
         self.evict_box_page_cache = bool(self.evict_box_page_cache)
         self.sbox_size = int(self.sbox_size)
         if self.sbox_size < 0:
@@ -1738,6 +1759,71 @@ class _ActiveSaveSession:
     layer_name_to_idx: dict[str, int] = field(default_factory=dict)
     base_offset: int = 0
     skipped_partial_prefix: bool = False
+    pending_layer_futures: dict[int, concurrent.futures.Future] = field(default_factory=dict)
+
+
+class _CudaPinnedStage:
+    """Reusable pinned host staging buffers for zero-sync CUDA H2D scatter."""
+
+    def __init__(self) -> None:
+        self.cap_rows: int = 0
+        self.d_c: int = 0
+        self.d_pe: int = 0
+        self.c_i8: Optional[torch.Tensor] = None
+        self.pe_i8: Optional[torch.Tensor] = None
+        self.cs: Optional[torch.Tensor] = None
+        self.ps: Optional[torch.Tensor] = None
+        self.phys: Optional[torch.Tensor] = None
+        self.slots: Optional[torch.Tensor] = None
+        self.local_idx: Optional[torch.Tensor] = None
+        self.ev: Optional[torch.cuda.Event] = None
+
+    def ensure(self, rows: int, d_c: int, d_pe: int) -> None:
+        if rows <= self.cap_rows and d_c == self.d_c and d_pe == self.d_pe:
+            return
+        cap = max(rows, self.cap_rows * 2 if (d_c == self.d_c and d_pe == self.d_pe) else rows)
+        self.c_i8 = torch.empty((cap, d_c), dtype=torch.int8, device="cpu", pin_memory=True)
+        self.pe_i8 = torch.empty((cap, d_pe), dtype=torch.int8, device="cpu", pin_memory=True)
+        self.cs = torch.empty((cap,), dtype=torch.float32, device="cpu", pin_memory=True)
+        self.ps = torch.empty((cap,), dtype=torch.float32, device="cpu", pin_memory=True)
+        self.phys = torch.empty((cap,), dtype=torch.long, device="cpu", pin_memory=True)
+        self.slots = torch.empty((cap,), dtype=torch.long, device="cpu", pin_memory=True)
+        self.local_idx = torch.empty((cap,), dtype=torch.long, device="cpu", pin_memory=True)
+        self.cap_rows = cap
+        self.d_c = d_c
+        self.d_pe = d_pe
+        if self.ev is None:
+            self.ev = torch.cuda.Event()
+
+
+class _CudaWorkerSlot:
+    """Per-worker dedicated CUDA H2D stream + double-buffered pinned staging ring."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.stream = torch.cuda.Stream(device=device)
+        self.stages = (_CudaPinnedStage(), _CudaPinnedStage())
+        self.in_use = (False, False)
+        self.cursor = 0
+        self.lock = threading.Lock()
+
+    def next_stage(self, rows: int, d_c: int, d_pe: int) -> tuple[int, _CudaPinnedStage]:
+        idx = self.cursor & 1
+        self.cursor += 1
+        st = self.stages[idx]
+        if self.in_use[idx] and st.ev is not None:
+            st.ev.synchronize()
+        st.ensure(rows, d_c, d_pe)
+        return idx, st
+
+    def mark_recorded(self, idx: int) -> None:
+        st = self.stages[idx]
+        assert st.ev is not None
+        st.ev.record(self.stream)
+        if idx == 0:
+            self.in_use = (True, self.in_use[1])
+        else:
+            self.in_use = (self.in_use[0], True)
 
 
 # ---------------------------------------------------------------------------
@@ -1929,6 +2015,7 @@ def _load_torch_mla_session_from_dir(
     box_index_mode: Optional[str] = None,
     tier_policy: Optional[str] = None,
     host_ram_budget_mib: Optional[float] = None,
+    use_o_direct: Optional[bool | str] = None,
 ) -> TorchHorizonMLASession:
     """Open a persisted NVMe `TorchHorizonMLASession` at `0 B` Host RAM (no cold reads)."""
     sdir = Path(session_dir)
@@ -1942,6 +2029,8 @@ def _load_torch_mla_session_from_dir(
         tier_candidates["box_index_mode"] = str(box_index_mode)
     if tier_policy is not None:
         tier_candidates["tier_policy"] = str(tier_policy)
+    if use_o_direct is not None:
+        tier_candidates["use_o_direct"] = use_o_direct
 
     if (sdir / "session_meta.json").exists() and (sdir / "hot_state.pt").exists():
         load_extra = _filter_supported_kwargs(
@@ -2073,50 +2162,69 @@ def _save_torch_mla_session_atomic(
     pre_close_host_bytes = session.host_bytes()
     num_tokens = max((layer.offset for layer in session.layers), default=0)
 
-    for li, layer in enumerate(session.layers):
+    def _export_one(li_layer: tuple[int, TorchHorizonMLACache]) -> tuple[int, dict[str, Any], dict[str, torch.Tensor], dict[str, np.ndarray], dict[str, Any]]:
+        li, layer = li_layer
         lmeta, lhot = layer._export_layer_state(sdir, file_stem=f"layer_{li:03d}")
         lmeta["layer_idx"] = li
 
         dtypes_map: dict[str, str] = {}
+        local_npz: dict[str, np.ndarray] = {}
         for k, tensor in lhot.items():
             arr, dt_str = _tensor_to_npz_array(tensor)
-            npz_arrays[f"L{li:03d}_{k}"] = arr
+            local_npz[f"L{li:03d}_{k}"] = arr
             dtypes_map[k] = dt_str
         lmeta["npz_dtypes"] = dtypes_map
-
-        layer_metas.append(lmeta)
-        all_hot.append(lhot)
 
         blk_path = sdir / lmeta["blk_file"]
         box_path = sdir / lmeta["box_file"]
         sbox_rel = lmeta.get("sbox_file")
         sbox_path = (sdir / sbox_rel) if sbox_rel else None
-        layer_index_entries.append(
-            {
-                "layer_idx": li,
-                "offset": int(lmeta.get("offset", layer.offset)),
-                "n_sink": int(lmeta.get("n_sink", layer.n_sink)),
-                "hot_len": int(lmeta.get("hot_len", layer.hot_len)),
-                "n_cold": int(lmeta.get("n_cold", layer.n_cold)),
-                "n_blocks": int(lmeta.get("n_blocks", layer.n_blocks)),
-                "n_sboxes": int(lmeta.get("n_sboxes", getattr(layer, "n_sboxes", 0))),
-                "sbox_size": int(lmeta.get("sbox_size", getattr(layer, "sbox_size", 0))),
-                "tail_n": int(lmeta.get("tail_n", layer._tail_n)),
-                "blk_file": lmeta["blk_file"],
-                "box_file": lmeta["box_file"],
-                "sbox_file": sbox_rel,
-                "blk_bytes": int(blk_path.stat().st_size) if blk_path.exists() else 0,
-                "box_bytes": int(box_path.stat().st_size) if box_path.exists() else 0,
-                "sbox_bytes": int(sbox_path.stat().st_size) if (sbox_path is not None and sbox_path.exists()) else 0,
-            }
-        )
+        idx_entry = {
+            "layer_idx": li,
+            "offset": int(lmeta.get("offset", layer.offset)),
+            "n_sink": int(lmeta.get("n_sink", layer.n_sink)),
+            "hot_len": int(lmeta.get("hot_len", layer.hot_len)),
+            "n_cold": int(lmeta.get("n_cold", layer.n_cold)),
+            "n_blocks": int(lmeta.get("n_blocks", layer.n_blocks)),
+            "n_sboxes": int(lmeta.get("n_sboxes", getattr(layer, "n_sboxes", 0))),
+            "sbox_size": int(lmeta.get("sbox_size", getattr(layer, "sbox_size", 0))),
+            "tail_n": int(lmeta.get("tail_n", layer._tail_n)),
+            "blk_file": lmeta["blk_file"],
+            "box_file": lmeta["box_file"],
+            "sbox_file": sbox_rel,
+            "blk_bytes": int(blk_path.stat().st_size) if blk_path.exists() else 0,
+            "box_bytes": int(box_path.stat().st_size) if box_path.exists() else 0,
+            "sbox_bytes": int(sbox_path.stat().st_size) if (sbox_path is not None and sbox_path.exists()) else 0,
+        }
+        return li, lmeta, lhot, local_npz, idx_entry
+
+    n_layers_sess = len(session.layers)
+    if n_layers_sess > 1:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(4, n_layers_sess), thread_name_prefix="hkv-save-export"
+        ) as ex:
+            exported = list(ex.map(_export_one, enumerate(session.layers)))
+    else:
+        exported = [_export_one((li, layer)) for li, layer in enumerate(session.layers)]
+
+    exported.sort(key=lambda item: item[0])
+    for _, lmeta, lhot, local_npz, idx_entry in exported:
+        layer_metas.append(lmeta)
+        all_hot.append(lhot)
+        npz_arrays.update(local_npz)
+        layer_index_entries.append(idx_entry)
 
     nvme_bytes = _dir_nvme_bytes(sdir)
     first_meta = layer_metas[0] if layer_metas else {}
 
-    # 1. Native TorchHorizonMLASession files (atomic!)
+    # 1 & 2. Persist hot_state.pt and state.npz concurrently (both atomic temp -> fsync -> os.replace)
     hot_file = "hot_state.pt"
-    _atomic_torch_save(sdir / hot_file, all_hot)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="hkv-save-blob") as blob_ex:
+        f_pt = blob_ex.submit(_atomic_torch_save, sdir / hot_file, all_hot)
+        f_npz = blob_ex.submit(_atomic_save_npz, sdir / "state.npz", npz_arrays)
+        f_pt.result()
+        f_npz.result()
+
     native_envelope = {
         "format_version": 1,
         "session_type": "multi_layer",
@@ -2127,8 +2235,6 @@ def _save_torch_mla_session_atomic(
     }
     _atomic_write_json(sdir / "session_meta.json", native_envelope)
 
-    # 2. Connector portable atomic files: state.npz + meta.json + session_index.json
-    _atomic_save_npz(sdir / "state.npz", npz_arrays)
     connector_meta = {
         "format_version": 1,
         "family": "mla",
@@ -2245,10 +2351,100 @@ class HorizonKVConnector(KVConnectorBase_V1):
         self._staged_layer_outputs: dict[
             tuple[str, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]
         ] = {}
+        self._pending_load_futures: dict[
+            tuple[str, str], tuple[concurrent.futures.Future, Optional[torch.device]]
+        ] = {}
         self._completed_full_restore_stats: dict[tuple[str, str], dict[str, Any]] = {}
         self._staged_queries: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         self._active_save_sessions: dict[str, _ActiveSaveSession] = {}
         self._layer_name_to_idx: dict[str, int] = {}
+
+        # Bounded async I/O pools + per-device CUDA H2D/D2H streams & pinned staging
+        self._io_pool_lock = threading.Lock()
+        self._load_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._save_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._cuda_load_slots: dict[int, list[_CudaWorkerSlot]] = {}
+        self._cuda_d2h_streams: dict[int, torch.cuda.Stream] = {}
+        self._step_block_idx_cache: dict[tuple[str, str, tuple[int, ...]], torch.Tensor] = {}
+        self._step_slot_map_cache: dict[tuple[str, int, str], tuple[Any, torch.Tensor]] = {}
+
+    def _get_load_pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        if self._load_pool is None:
+            with self._io_pool_lock:
+                if self._load_pool is None:
+                    n_workers = max(1, min(self.config.load_workers, max(1, self.config.num_layers)))
+                    self._load_pool = concurrent.futures.ThreadPoolExecutor(
+                        max_workers=n_workers, thread_name_prefix="hkv-vllm-load"
+                    )
+        return self._load_pool
+
+    def _get_save_pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        if self._save_pool is None:
+            with self._io_pool_lock:
+                if self._save_pool is None:
+                    n_workers = max(1, min(4, max(1, self.config.num_layers)))
+                    self._save_pool = concurrent.futures.ThreadPoolExecutor(
+                        max_workers=n_workers, thread_name_prefix="hkv-vllm-save"
+                    )
+        return self._save_pool
+
+    def _get_cuda_load_slots(self, device: torch.device) -> list[_CudaWorkerSlot]:
+        dev_idx = int(device.index) if device.index is not None else torch.cuda.current_device()
+        slots = self._cuda_load_slots.get(dev_idx)
+        if slots is None:
+            with self._io_pool_lock:
+                slots = self._cuda_load_slots.get(dev_idx)
+                if slots is None:
+                    n_slots = max(1, min(self.config.load_workers, max(1, self.config.num_layers)))
+                    slots = [_CudaWorkerSlot(device) for _ in range(n_slots)]
+                    self._cuda_load_slots[dev_idx] = slots
+        return slots
+
+    def _get_cuda_d2h_stream(self, device: torch.device) -> torch.cuda.Stream:
+        dev_idx = int(device.index) if device.index is not None else torch.cuda.current_device()
+        stream = self._cuda_d2h_streams.get(dev_idx)
+        if stream is None:
+            with self._io_pool_lock:
+                stream = self._cuda_d2h_streams.get(dev_idx)
+                if stream is None:
+                    stream = torch.cuda.Stream(device=device)
+                    self._cuda_d2h_streams[dev_idx] = stream
+        return stream
+
+    def _drain_pending_loads(self, request_id: Optional[str] = None, *, raise_errors: bool = False) -> None:
+        keys = [
+            k
+            for k in list(self._pending_load_futures.keys())
+            if request_id is None or k[0] == request_id
+        ]
+        if not keys:
+            return
+        first_err: Optional[BaseException] = None
+        for key in keys:
+            item = self._pending_load_futures.pop(key, None)
+            if item is None:
+                continue
+            fut, target_dev = item
+            try:
+                res, ev = fut.result()
+                if ev is not None and target_dev is not None and target_dev.type == "cuda":
+                    torch.cuda.current_stream(target_dev).wait_event(ev)
+                self._staged_layer_outputs[key] = res
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        if raise_errors and first_err is not None:
+            raise first_err
+
+    def _drain_active_save(self, active: _ActiveSaveSession, *, raise_errors: bool = True) -> None:
+        if not active.pending_layer_futures:
+            return
+        futs = list(active.pending_layer_futures.values())
+        active.pending_layer_futures.clear()
+        concurrent.futures.wait(futs)
+        if raise_errors:
+            for fut in futs:
+                fut.result()
 
     def _validate_load_mode(self, eff_mode: str) -> None:
         if eff_mode not in ("dc_box_demand", "full_restore"):
@@ -2394,12 +2590,14 @@ class HorizonKVConnector(KVConnectorBase_V1):
             for req_id in list(self._active_save_sessions.keys()):
                 active = self._active_save_sessions[req_id]
                 if Path(active.spec.session_dir).resolve() == target_dir:
+                    self._drain_active_save(active, raise_errors=False)
                     active.session.close()
                     self._active_save_sessions.pop(req_id, None)
         return self.registry.evict_session(key)
 
     def release_session(self, request_id: str) -> None:
         """Close worker-side FDs and release reader pins for `request_id` (preserving live NVMe files)."""
+        self._drain_pending_loads(request_id, raise_errors=False)
         sess = self._loaded_sessions.pop(request_id, None)
         if sess is not None:
             sess.close()
@@ -2417,6 +2615,7 @@ class HorizonKVConnector(KVConnectorBase_V1):
 
     def clear_connector_metadata(self) -> None:
         """Clear bound step metadata and release transient per-step staged GPU KV outputs."""
+        self._drain_pending_loads(raise_errors=False)
         for req_id in list(self._step_loaded_req_ids):
             spec = self._loaded_specs.get(req_id)
             if spec is not None and spec.mode == "full_restore":
@@ -2425,6 +2624,8 @@ class HorizonKVConnector(KVConnectorBase_V1):
         self._staged_layer_outputs.clear()
         self._completed_full_restore_stats.clear()
         self._staged_queries.clear()
+        self._step_block_idx_cache.clear()
+        self._step_slot_map_cache.clear()
         super().clear_connector_metadata()
 
     def get_finished(
@@ -2445,6 +2646,7 @@ class HorizonKVConnector(KVConnectorBase_V1):
                 self.release_session(req_id)
                 active = self._active_save_sessions.pop(req_id, None)
                 if active is not None:
+                    self._drain_active_save(active, raise_errors=False)
                     active.session.close()
                     staging_dir = Path(active.spec.session_dir)
                     if staging_dir.exists():
@@ -2456,12 +2658,14 @@ class HorizonKVConnector(KVConnectorBase_V1):
 
     def close(self) -> None:
         """Close all open NVMe file descriptors across loaded and in-flight sessions."""
+        self._drain_pending_loads(raise_errors=False)
         for req_id in list(self._loaded_sessions.keys()):
             self.release_session(req_id)
         for req_id in list(self._loaded_reader_pins.keys()):
             pin = self._loaded_reader_pins.pop(req_id)
             _release_reader_pin(pin[0], pin[1])
         for active in list(self._active_save_sessions.values()):
+            self._drain_active_save(active, raise_errors=False)
             active.session.close()
         self._active_save_sessions.clear()
         self._inflight_prefill.clear()
@@ -2469,6 +2673,17 @@ class HorizonKVConnector(KVConnectorBase_V1):
         self._staged_layer_outputs.clear()
         self._completed_full_restore_stats.clear()
         self._staged_queries.clear()
+        self._step_block_idx_cache.clear()
+        self._step_slot_map_cache.clear()
+        with self._io_pool_lock:
+            lp, self._load_pool = self._load_pool, None
+            sp, self._save_pool = self._save_pool, None
+        if lp is not None:
+            lp.shutdown(wait=True)
+        if sp is not None:
+            sp.shutdown(wait=True)
+        self._cuda_load_slots.clear()
+        self._cuda_d2h_streams.clear()
 
     def __enter__(self) -> "HorizonKVConnector":
         return self
@@ -2941,9 +3156,12 @@ class HorizonKVConnector(KVConnectorBase_V1):
             return {"requests_loaded": 0, "host_bytes": self.host_bytes(), "load_ms": 0.0}
 
         # Clear transient per-step outputs from any prior step so GPU tensors never accumulate
+        self._drain_pending_loads(raise_errors=False)
         self._staged_layer_outputs.clear()
         self._completed_full_restore_stats.clear()
         self._step_loaded_req_ids.clear()
+        self._step_block_idx_cache.clear()
+        self._step_slot_map_cache.clear()
 
         kv_caches = _extract_kv_caches(forward_context, kwargs)
         for kvc in kv_caches.values():
@@ -2991,6 +3209,7 @@ class HorizonKVConnector(KVConnectorBase_V1):
                             box_index_mode=self.config.box_index_mode,
                             tier_policy=self.config.tier_policy,
                             host_ram_budget_mib=self.config.host_ram_budget_mib,
+                            use_o_direct=self.config.use_o_direct,
                         )
                         break
                     except FileNotFoundError:
@@ -3136,9 +3355,36 @@ class HorizonKVConnector(KVConnectorBase_V1):
                 (inv_map.get(li, f"layer_{li}"), li, None) for li in range(expected_n)
             ]
 
-        for layer_name, layer_idx, kv_cache in resolved_targets:
+        def _restore_one(
+            target_idx: int,
+            layer_name: str,
+            layer_idx: int,
+            kv_cache: Optional[torch.Tensor],
+        ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]], Optional[torch.cuda.Event]]:
             layer_cache = session[layer_idx]
-            result = self._full_restore_layer(
+            target_dev = kv_cache.device if kv_cache is not None else layer_cache.device
+            worker_slot: Optional[_CudaWorkerSlot] = None
+            if target_dev.type == "cuda":
+                slots = self._get_cuda_load_slots(target_dev)
+                worker_slot = slots[target_idx % len(slots)]
+            if worker_slot is not None:
+                with worker_slot.lock:
+                    res = self._full_restore_layer(
+                        req_id=req_id,
+                        layer_name=layer_name,
+                        layer_idx=layer_idx,
+                        layer_cache=layer_cache,
+                        kv_cache=kv_cache,
+                        block_ids=spec.block_ids,
+                        num_external_tokens=spec.num_external_tokens,
+                        num_computed_tokens=spec.num_computed_tokens,
+                        return_restored_tensors=return_restored_tensors,
+                        cuda_slot=worker_slot,
+                    )
+                    ev = torch.cuda.Event()
+                    ev.record(worker_slot.stream)
+                    return res, ev
+            res = self._full_restore_layer(
                 req_id=req_id,
                 layer_name=layer_name,
                 layer_idx=layer_idx,
@@ -3148,7 +3394,49 @@ class HorizonKVConnector(KVConnectorBase_V1):
                 num_external_tokens=spec.num_external_tokens,
                 num_computed_tokens=spec.num_computed_tokens,
                 return_restored_tensors=return_restored_tensors,
+                cuda_slot=None,
             )
+            return res, None
+
+        use_async_pipeline = bool(self.config.async_load and len(resolved_targets) > 0)
+        use_parallel = len(resolved_targets) > 1 and self.config.load_workers > 1
+
+        if use_async_pipeline:
+            pool = self._get_load_pool()
+            for ti, (layer_name, layer_idx, kv_cache) in enumerate(resolved_targets):
+                target_dev = kv_cache.device if kv_cache is not None else session[layer_idx].device
+                fut = pool.submit(_restore_one, ti, layer_name, layer_idx, kv_cache)
+                self._pending_load_futures[(req_id, layer_name)] = (fut, target_dev)
+                restored += 1
+            return restored
+
+        if use_parallel:
+            pool = self._get_load_pool()
+            futs: list[tuple[str, torch.device, concurrent.futures.Future]] = []
+            for ti, (layer_name, layer_idx, kv_cache) in enumerate(resolved_targets):
+                target_dev = kv_cache.device if kv_cache is not None else session[layer_idx].device
+                futs.append((layer_name, target_dev, pool.submit(_restore_one, ti, layer_name, layer_idx, kv_cache)))
+            concurrent.futures.wait([f for _, _, f in futs])
+            first_err: Optional[BaseException] = None
+            for layer_name, target_dev, fut in futs:
+                try:
+                    result, ev = fut.result()
+                    if ev is not None and target_dev.type == "cuda":
+                        torch.cuda.current_stream(target_dev).wait_event(ev)
+                    self._staged_layer_outputs[(req_id, layer_name)] = result
+                    restored += 1
+                except BaseException as exc:
+                    if first_err is None:
+                        first_err = exc
+            if first_err is not None:
+                raise first_err
+            return restored
+
+        for ti, (layer_name, layer_idx, kv_cache) in enumerate(resolved_targets):
+            target_dev = kv_cache.device if kv_cache is not None else session[layer_idx].device
+            result, ev = _restore_one(ti, layer_name, layer_idx, kv_cache)
+            if ev is not None and target_dev.type == "cuda":
+                torch.cuda.current_stream(target_dev).wait_event(ev)
             self._staged_layer_outputs[(req_id, layer_name)] = result
             restored += 1
         return restored
@@ -3167,6 +3455,7 @@ class HorizonKVConnector(KVConnectorBase_V1):
         num_computed_tokens: int = 0,
         chunk_blocks: int = 1024,
         return_restored_tensors: bool = False,
+        cuda_slot: Optional[_CudaWorkerSlot] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
         """Reconstruct and scatter ONLY `[num_computed_tokens, num_computed_tokens + num_external_tokens)`.
 
@@ -3174,6 +3463,9 @@ class HorizonKVConnector(KVConnectorBase_V1):
         preserving already-computed GPU prefix blocks `[0, num_computed_tokens)` bitwise untouched.
         When `kv_cache is not None` and `return_restored_tensors=False`, scatters directly in-place
         into `kv_cache` without materializing duplicate full-sequence tensors on GPU.
+        On CUDA, performs range filtering, physical block tracking, and coverage accounting on CPU
+        before staging into double-buffered pinned host buffers and launching async H2D transfers
+        on a dedicated CUDA stream (zero GPU->CPU synchronizations per chunk).
         Raises `RuntimeError` if fewer tokens are restored than promised by `num_external_tokens`.
         """
         t0 = time.perf_counter()
@@ -3200,7 +3492,7 @@ class HorizonKVConnector(KVConnectorBase_V1):
 
         kv_view: Optional[torch.Tensor] = None
         block_size = self.config.vllm_block_size
-        block_ids_t: Optional[torch.Tensor] = None
+        block_ids_np: Optional[np.ndarray] = None
 
         if kv_cache is not None:
             if kv_cache.ndim == 3:
@@ -3227,184 +3519,332 @@ class HorizonKVConnector(KVConnectorBase_V1):
                             f"Allocated {len(block_ids)} vLLM blocks, but need {need_blocks} "
                             f"for positions [{start_pos}, {end_pos}) at block_size={block_size}"
                         )
-                    block_ids_t = torch.tensor(block_ids[:need_blocks], device=target_device, dtype=torch.long)
+                    block_ids_np = np.asarray(block_ids[:need_blocks], dtype=np.int64)
                 else:
                     if kv_view.shape[0] < need_blocks:
                         raise ValueError(
                             f"kv_cache has {kv_view.shape[0]} blocks, need {need_blocks}"
                         )
-                    block_ids_t = torch.arange(need_blocks, device=target_device, dtype=torch.long)
+                    block_ids_np = np.arange(need_blocks, dtype=np.int64)
+
+        is_cuda_target = target_device.type == "cuda"
+        stream_ctx = (
+            torch.cuda.stream(cuda_slot.stream)
+            if (is_cuda_target and cuda_slot is not None)
+            else contextmanager(lambda: (yield))()
+        )
 
         # Only materialize full output buffers when no paged kv_cache target exists or explicitly requested
         materialize_outputs = (kv_cache is None) or bool(return_restored_tensors)
-        out_c: Optional[torch.Tensor] = (
-            torch.empty((n_restore, d_c), device=target_device, dtype=target_dtype)
-            if materialize_outputs
-            else None
-        )
-        out_pe: Optional[torch.Tensor] = (
-            torch.empty((n_restore, d_pe), device=target_device, dtype=target_dtype)
-            if materialize_outputs
-            else None
-        )
-        restored_mask = (
-            torch.zeros((n_restore,), device=target_device, dtype=torch.bool)
-            if n_restore > 0
-            else None
-        )
-
-        nvme_blk_bytes_read = 0
-        pcie_bytes_transferred = 0
-        is_cuda_target = target_device.type == "cuda"
-        touched_phys_blocks: set[int] = set()
-        cold_blocks_read = 0
-
-        def _scatter_chunk(c_chunk: torch.Tensor, pe_chunk: torch.Tensor, pos_chunk: torch.Tensor) -> int:
-            if n_restore == 0 or int(pos_chunk.numel()) == 0:
-                return 0
-            pos_l = pos_chunk.to(device=target_device, dtype=torch.long)
-            mask = (pos_l >= start_pos) & (pos_l < end_pos)
-            if not bool(mask.any()):
-                return 0
-            pos_v = pos_l[mask]
-            local_idx = pos_v - start_pos
-            c_v = c_chunk.to(device=target_device, dtype=target_dtype)[mask]
-            pe_v = pe_chunk.to(device=target_device, dtype=target_dtype)[mask]
-            if out_c is not None and out_pe is not None:
-                out_c[local_idx] = c_v
-                out_pe[local_idx] = pe_v
-            if kv_view is not None and block_ids_t is not None:
-                phys = block_ids_t[pos_v // block_size]
-                slots = pos_v % block_size
-                kv_view[phys, slots, :d_c] = c_v
-                kv_view[phys, slots, d_c:] = pe_v
-                touched_phys_blocks.update(int(x) for x in phys.detach().cpu().unique().tolist())
-            if restored_mask is not None:
-                restored_mask[local_idx] = True
-            return int(pos_v.numel())
-
-        if n_restore > 0:
-            # 1. L0 attention sinks (only if `[start_pos, end_pos)` overlaps `[0, n_sink)`)
-            if layer_cache.n_sink > 0 and start_pos < layer_cache.n_sink:
-                ns = layer_cache.n_sink
-                written = _scatter_chunk(
-                    layer_cache.sink_c[:ns],
-                    layer_cache.sink_pe[:ns],
-                    layer_cache.sink_pos[:ns],
-                )
-                if is_cuda_target:
-                    pcie_bytes_transferred += written * (d_c + d_pe) * elem_size
-
-            # 2. L4 cold archive (stream only blocks overlapping `[start_pos, end_pos)`)
-            if layer_cache.n_cold > 0:
-                if layer_cache.is_disk:
-                    nb = layer_cache.n_blocks
-                    cold_base = int(layer_cache.sink)
-                    B = int(layer_cache.box_block_size)
-                    b_start = max(0, (start_pos - cold_base) // B)
-                    b_end = min(nb, max(0, (end_pos - cold_base + B - 1) // B))
-                    for b0 in range(b_start, b_end, chunk_blocks):
-                        b1 = min(b0 + chunk_blocks, b_end)
-                        blk_arr, read_b = layer_cache._read_blocks_disk(
-                            np.arange(b0, b1, dtype=np.int32)
-                        )
-                        nvme_blk_bytes_read += read_b
-                        cold_blocks_read += b1 - b0
-                        c_i8 = torch.from_numpy(np.ascontiguousarray(blk_arr["c"].reshape(-1, d_c)))
-                        pe_i8 = torch.from_numpy(np.ascontiguousarray(blk_arr["pe"].reshape(-1, d_pe)))
-                        cs = torch.from_numpy(np.ascontiguousarray(blk_arr["cs"].reshape(-1))).to(torch.float32)
-                        ps = torch.from_numpy(np.ascontiguousarray(blk_arr["ps"].reshape(-1))).to(torch.float32)
-                        pos = torch.from_numpy(np.ascontiguousarray(blk_arr["pos"].reshape(-1)))
-
-                        c_dq = (c_i8.to(device=target_device, dtype=torch.float32) * cs.to(target_device)[:, None]).to(target_dtype)
-                        pe_dq = (pe_i8.to(device=target_device, dtype=torch.float32) * ps.to(target_device)[:, None]).to(target_dtype)
-                        written = _scatter_chunk(c_dq, pe_dq, pos)
-                        if is_cuda_target:
-                            pcie_bytes_transferred += written * layer_cache._pcie_tok_int8_bytes
-
-                    if layer_cache._tail_n > 0:
-                        tn = layer_cache._tail_n
-                        c_i8 = torch.from_numpy(np.ascontiguousarray(layer_cache._tail_c[:tn]))
-                        pe_i8 = torch.from_numpy(np.ascontiguousarray(layer_cache._tail_pe[:tn]))
-                        cs = torch.from_numpy(np.ascontiguousarray(layer_cache._tail_cs[:tn])).to(torch.float32)
-                        ps = torch.from_numpy(np.ascontiguousarray(layer_cache._tail_ps[:tn])).to(torch.float32)
-                        pos = torch.from_numpy(np.ascontiguousarray(layer_cache._tail_pos[:tn]))
-
-                        c_dq = (c_i8.to(device=target_device, dtype=torch.float32) * cs.to(target_device)[:, None]).to(target_dtype)
-                        pe_dq = (pe_i8.to(device=target_device, dtype=torch.float32) * ps.to(target_device)[:, None]).to(target_dtype)
-                        written = _scatter_chunk(c_dq, pe_dq, pos)
-                        if is_cuda_target:
-                            pcie_bytes_transferred += written * layer_cache._pcie_tok_int8_bytes
-                else:
-                    nc = layer_cache.n_cold
-                    c_i8 = torch.from_numpy(np.ascontiguousarray(layer_cache._ram_c[:nc]))
-                    pe_i8 = torch.from_numpy(np.ascontiguousarray(layer_cache._ram_pe[:nc]))
-                    cs = torch.from_numpy(np.ascontiguousarray(layer_cache._ram_cs[:nc])).to(torch.float32)
-                    ps = torch.from_numpy(np.ascontiguousarray(layer_cache._ram_ps[:nc])).to(torch.float32)
-                    pos = torch.from_numpy(np.ascontiguousarray(layer_cache._ram_pos[:nc]))
-                    c_dq = (c_i8.to(device=target_device, dtype=torch.float32) * cs.to(target_device)[:, None]).to(target_dtype)
-                    pe_dq = (pe_i8.to(device=target_device, dtype=torch.float32) * ps.to(target_device)[:, None]).to(target_dtype)
-                    written = _scatter_chunk(c_dq, pe_dq, pos)
-                    if is_cuda_target:
-                        pcie_bytes_transferred += written * layer_cache._pcie_tok_int8_bytes
-
-            # 3. L1_hot chronological ring (exact dtype)
-            if layer_cache.hot_len > 0:
-                hc, hpe, hpos = layer_cache._get_hot_chronological()
-                written = _scatter_chunk(hc, hpe, hpos)
-                if is_cuda_target:
-                    pcie_bytes_transferred += written * (d_c + d_pe) * elem_size
-
-        restored_count = int(restored_mask.sum().item()) if restored_mask is not None else 0
-        if restored_count != expected_restore_tokens:
-            raise RuntimeError(
-                f"Short restore for request_id={req_id!r} layer={layer_name!r}: "
-                f"restored {restored_count} tokens, expected {expected_restore_tokens} "
-                f"for range [{start_pos}, {end_pos})"
+        with stream_ctx:
+            out_c: Optional[torch.Tensor] = (
+                torch.empty((n_restore, d_c), device=target_device, dtype=target_dtype)
+                if materialize_outputs
+                else None
+            )
+            out_pe: Optional[torch.Tensor] = (
+                torch.empty((n_restore, d_pe), device=target_device, dtype=target_dtype)
+                if materialize_outputs
+                else None
             )
 
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        blocks_scattered = len(touched_phys_blocks)
-        full_reload_bytes = int(n_restore * (d_c + d_pe) * elem_size)
-        stats: dict[str, Any] = {
-            "mode": "full_restore",
-            "layer_name": layer_name,
-            "layer_idx": layer_idx,
-            "request_id": req_id,
-            "start_pos": start_pos,
-            "end_pos": end_pos,
-            "num_computed_tokens": start_pos,
-            "tokens_restored": restored_count,
-            "blocks_scattered": blocks_scattered,
-            "block_size": block_size,
-            "tensors_materialized": materialize_outputs,
-            "n_sink": layer_cache.n_sink,
-            "n_hot": layer_cache.hot_len,
-            "n_cold": layer_cache.n_cold,
-            "n_total_blocks": layer_cache.n_blocks,
-            "n_cand_blocks": cold_blocks_read,
-            "prune_ratio": (
-                1.0 - float(cold_blocks_read) / float(layer_cache.n_blocks)
-                if layer_cache.n_blocks > 0
-                else 0.0
-            ),
-            "nvme_blk_bytes_read": nvme_blk_bytes_read,
-            "pcie_bytes_transferred": pcie_bytes_transferred,
-            "full_reload_bytes": full_reload_bytes,
-            "host_bytes": layer_cache.host_bytes(),
-            "disk_bytes": layer_cache.disk_bytes(),
-            "load_ms": elapsed_ms,
-        }
-        if materialize_outputs:
-            assert out_c is not None and out_pe is not None
-            out_pos = torch.arange(start_pos, end_pos, device=target_device, dtype=torch.int32)
-            return out_c, out_pe, out_pos, stats
-        return (
-            torch.empty((0, d_c), device=target_device, dtype=target_dtype),
-            torch.empty((0, d_pe), device=target_device, dtype=target_dtype),
-            torch.empty((0,), device=target_device, dtype=torch.int32),
-            stats,
-        )
+            restored_mask_np = np.zeros((n_restore,), dtype=np.bool_) if n_restore > 0 else None
+            nvme_blk_bytes_read = 0
+            pcie_bytes_transferred = 0
+            touched_phys_blocks: set[int] = set()
+            cold_blocks_read = 0
+
+            def _record_cpu_indices(pos_np: np.ndarray) -> tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+                """Compute in-range mask & scatter indices purely on CPU (zero GPU sync)."""
+                mask_np = (pos_np >= start_pos) & (pos_np < end_pos)
+                if not np.any(mask_np):
+                    return mask_np, None, None, None
+                pos_v_np = pos_np[mask_np]
+                local_idx_np = pos_v_np - start_pos
+                if restored_mask_np is not None:
+                    restored_mask_np[local_idx_np] = True
+                phys_np: Optional[np.ndarray] = None
+                slots_np: Optional[np.ndarray] = None
+                if kv_view is not None and block_ids_np is not None:
+                    phys_np = block_ids_np[pos_v_np // block_size]
+                    slots_np = pos_v_np % block_size
+                    touched_phys_blocks.update(int(x) for x in np.unique(phys_np).tolist())
+                return mask_np, local_idx_np, phys_np, slots_np
+
+            def _scatter_device_chunk(
+                c_chunk: torch.Tensor,
+                pe_chunk: torch.Tensor,
+                pos_np: np.ndarray,
+            ) -> int:
+                """Scatter already-dequantized (L0/L1_hot) chunk with CPU-computed indices (zero GPU sync)."""
+                if n_restore == 0 or pos_np.size == 0:
+                    return 0
+                mask_np, local_idx_np, phys_np, slots_np = _record_cpu_indices(pos_np)
+                if local_idx_np is None:
+                    return 0
+                m = int(local_idx_np.size)
+                if m == int(pos_np.size):
+                    c_sel = c_chunk
+                    pe_sel = pe_chunk
+                else:
+                    # Contiguous slice fast path (L0 and L1_hot ranges are almost always contiguous!)
+                    nz = np.flatnonzero(mask_np)
+                    s0, s1 = int(nz[0]), int(nz[-1]) + 1
+                    if s1 - s0 == m:
+                        c_sel = c_chunk[s0:s1]
+                        pe_sel = pe_chunk[s0:s1]
+                    else:
+                        idx_src = torch.from_numpy(nz).to(device=c_chunk.device, dtype=torch.long)
+                        c_sel = c_chunk.index_select(0, idx_src)
+                        pe_sel = pe_chunk.index_select(0, idx_src)
+
+                non_blocking = is_cuda_target and (c_sel.device.type == "cuda" or c_sel.is_pinned())
+                c_v = c_sel.to(device=target_device, dtype=target_dtype, non_blocking=non_blocking)
+                pe_v = pe_sel.to(device=target_device, dtype=target_dtype, non_blocking=non_blocking)
+
+                if out_c is not None and out_pe is not None:
+                    if local_idx_np[-1] - local_idx_np[0] + 1 == m and (m == 1 or bool(np.all(np.diff(local_idx_np) == 1))):
+                        lo = int(local_idx_np[0])
+                        out_c[lo : lo + m] = c_v
+                        out_pe[lo : lo + m] = pe_v
+                    else:
+                        loc_t = torch.from_numpy(local_idx_np).to(device=target_device, dtype=torch.long)
+                        out_c[loc_t] = c_v
+                        out_pe[loc_t] = pe_v
+
+                if kv_view is not None and phys_np is not None and slots_np is not None:
+                    if is_cuda_target and cuda_slot is not None:
+                        sidx, st = cuda_slot.next_stage(m, d_c, d_pe)
+                        assert st.phys is not None and st.slots is not None
+                        st.phys[:m].copy_(torch.from_numpy(phys_np))
+                        st.slots[:m].copy_(torch.from_numpy(slots_np))
+                        phys_t = st.phys[:m].to(device=target_device, non_blocking=True)
+                        slots_t = st.slots[:m].to(device=target_device, non_blocking=True)
+                        kv_view[phys_t, slots_t, :d_c] = c_v
+                        kv_view[phys_t, slots_t, d_c:] = pe_v
+                        cuda_slot.mark_recorded(sidx)
+                    else:
+                        phys_t = torch.from_numpy(phys_np).to(device=target_device, dtype=torch.long)
+                        slots_t = torch.from_numpy(slots_np).to(device=target_device, dtype=torch.long)
+                        kv_view[phys_t, slots_t, :d_c] = c_v
+                        kv_view[phys_t, slots_t, d_c:] = pe_v
+                return m
+
+            def _scatter_cold_int8_np(
+                c_np: np.ndarray,
+                pe_np: np.ndarray,
+                cs_np: np.ndarray,
+                ps_np: np.ndarray,
+                pos_np: np.ndarray,
+            ) -> int:
+                """Filter cold int8 tokens on CPU, stage into pinned memory, async H2D + dequant + scatter."""
+                if n_restore == 0 or pos_np.size == 0:
+                    return 0
+                pos_i64 = np.asarray(pos_np, dtype=np.int64).reshape(-1)
+                mask_np, local_idx_np, phys_np, slots_np = _record_cpu_indices(pos_i64)
+                if local_idx_np is None:
+                    return 0
+                m = int(local_idx_np.size)
+                if m == int(pos_i64.size):
+                    c_sel = np.ascontiguousarray(c_np)
+                    pe_sel = np.ascontiguousarray(pe_np)
+                    cs_sel = np.ascontiguousarray(cs_np, dtype=np.float32)
+                    ps_sel = np.ascontiguousarray(ps_np, dtype=np.float32)
+                else:
+                    c_sel = np.ascontiguousarray(c_np[mask_np])
+                    pe_sel = np.ascontiguousarray(pe_np[mask_np])
+                    cs_sel = np.ascontiguousarray(cs_np[mask_np], dtype=np.float32)
+                    ps_sel = np.ascontiguousarray(ps_np[mask_np], dtype=np.float32)
+
+                if is_cuda_target and cuda_slot is not None:
+                    sidx, st = cuda_slot.next_stage(m, d_c, d_pe)
+                    assert (
+                        st.c_i8 is not None
+                        and st.pe_i8 is not None
+                        and st.cs is not None
+                        and st.ps is not None
+                        and st.phys is not None
+                        and st.slots is not None
+                        and st.local_idx is not None
+                    )
+                    st.c_i8[:m].numpy()[:] = c_sel
+                    st.pe_i8[:m].numpy()[:] = pe_sel
+                    st.cs[:m].numpy()[:] = cs_sel
+                    st.ps[:m].numpy()[:] = ps_sel
+                    if phys_np is not None and slots_np is not None:
+                        st.phys[:m].numpy()[:] = phys_np
+                        st.slots[:m].numpy()[:] = slots_np
+                    if out_c is not None and out_pe is not None:
+                        st.local_idx[:m].numpy()[:] = local_idx_np
+
+                    c_dev = st.c_i8[:m].to(device=target_device, non_blocking=True)
+                    pe_dev = st.pe_i8[:m].to(device=target_device, non_blocking=True)
+                    cs_dev = st.cs[:m].to(device=target_device, non_blocking=True)
+                    ps_dev = st.ps[:m].to(device=target_device, non_blocking=True)
+                    c_dq = (c_dev.to(torch.float32) * cs_dev[:, None]).to(target_dtype)
+                    pe_dq = (pe_dev.to(torch.float32) * ps_dev[:, None]).to(target_dtype)
+
+                    if out_c is not None and out_pe is not None:
+                        loc_dev = st.local_idx[:m].to(device=target_device, non_blocking=True)
+                        out_c[loc_dev] = c_dq
+                        out_pe[loc_dev] = pe_dq
+                    if kv_view is not None and phys_np is not None and slots_np is not None:
+                        phys_dev = st.phys[:m].to(device=target_device, non_blocking=True)
+                        slots_dev = st.slots[:m].to(device=target_device, non_blocking=True)
+                        kv_view[phys_dev, slots_dev, :d_c] = c_dq
+                        kv_view[phys_dev, slots_dev, d_c:] = pe_dq
+                    cuda_slot.mark_recorded(sidx)
+                else:
+                    c_dq = (
+                        torch.from_numpy(c_sel).to(device=target_device, dtype=torch.float32)
+                        * torch.from_numpy(cs_sel).to(device=target_device)[:, None]
+                    ).to(target_dtype)
+                    pe_dq = (
+                        torch.from_numpy(pe_sel).to(device=target_device, dtype=torch.float32)
+                        * torch.from_numpy(ps_sel).to(device=target_device)[:, None]
+                    ).to(target_dtype)
+                    if out_c is not None and out_pe is not None:
+                        loc_dev = torch.from_numpy(local_idx_np).to(device=target_device, dtype=torch.long)
+                        out_c[loc_dev] = c_dq
+                        out_pe[loc_dev] = pe_dq
+                    if kv_view is not None and phys_np is not None and slots_np is not None:
+                        phys_dev = torch.from_numpy(phys_np).to(device=target_device, dtype=torch.long)
+                        slots_dev = torch.from_numpy(slots_np).to(device=target_device, dtype=torch.long)
+                        kv_view[phys_dev, slots_dev, :d_c] = c_dq
+                        kv_view[phys_dev, slots_dev, d_c:] = pe_dq
+                return m
+
+            contiguous_tiers = (
+                int(layer_cache.n_sink) + int(layer_cache.n_cold) + int(layer_cache.hot_len)
+                == int(layer_cache.offset)
+            )
+
+            if n_restore > 0:
+                # 1. L0 attention sinks (only if `[start_pos, end_pos)` overlaps `[0, n_sink)`)
+                if layer_cache.n_sink > 0 and start_pos < layer_cache.n_sink:
+                    ns = layer_cache.n_sink
+                    if contiguous_tiers and layer_cache.sink_pos.device.type == "cuda":
+                        sink_pos_np = np.arange(0, ns, dtype=np.int64)
+                    else:
+                        sink_pos_np = layer_cache.sink_pos[:ns].detach().cpu().numpy().astype(np.int64, copy=False)
+                    written = _scatter_device_chunk(
+                        layer_cache.sink_c[:ns],
+                        layer_cache.sink_pe[:ns],
+                        sink_pos_np,
+                    )
+                    if is_cuda_target:
+                        pcie_bytes_transferred += written * (d_c + d_pe) * elem_size
+
+                # 2. L4 cold archive (stream only blocks overlapping `[start_pos, end_pos)`)
+                if layer_cache.n_cold > 0:
+                    if layer_cache.is_disk:
+                        nb = layer_cache.n_blocks
+                        cold_base = int(layer_cache.sink)
+                        B = int(layer_cache.box_block_size)
+                        b_start = max(0, (start_pos - cold_base) // B)
+                        b_end = min(nb, max(0, (end_pos - cold_base + B - 1) // B))
+                        for b0 in range(b_start, b_end, chunk_blocks):
+                            b1 = min(b0 + chunk_blocks, b_end)
+                            blk_arr, read_b = layer_cache._read_blocks_disk(
+                                np.arange(b0, b1, dtype=np.int32)
+                            )
+                            nvme_blk_bytes_read += read_b
+                            cold_blocks_read += b1 - b0
+                            written = _scatter_cold_int8_np(
+                                blk_arr["c"].reshape(-1, d_c),
+                                blk_arr["pe"].reshape(-1, d_pe),
+                                blk_arr["cs"].reshape(-1),
+                                blk_arr["ps"].reshape(-1),
+                                blk_arr["pos"].reshape(-1),
+                            )
+                            if is_cuda_target:
+                                pcie_bytes_transferred += written * layer_cache._pcie_tok_int8_bytes
+
+                        if layer_cache._tail_n > 0:
+                            tn = layer_cache._tail_n
+                            written = _scatter_cold_int8_np(
+                                layer_cache._tail_c[:tn],
+                                layer_cache._tail_pe[:tn],
+                                layer_cache._tail_cs[:tn],
+                                layer_cache._tail_ps[:tn],
+                                layer_cache._tail_pos[:tn],
+                            )
+                            if is_cuda_target:
+                                pcie_bytes_transferred += written * layer_cache._pcie_tok_int8_bytes
+                    else:
+                        nc = layer_cache.n_cold
+                        written = _scatter_cold_int8_np(
+                            layer_cache._ram_c[:nc],
+                            layer_cache._ram_pe[:nc],
+                            layer_cache._ram_cs[:nc],
+                            layer_cache._ram_ps[:nc],
+                            layer_cache._ram_pos[:nc],
+                        )
+                        if is_cuda_target:
+                            pcie_bytes_transferred += written * layer_cache._pcie_tok_int8_bytes
+
+                # 3. L1_hot chronological ring (exact dtype)
+                if layer_cache.hot_len > 0:
+                    hc, hpe, hpos = layer_cache._get_hot_chronological()
+                    if contiguous_tiers and hpos.device.type == "cuda":
+                        hot_start = int(layer_cache.offset) - int(layer_cache.hot_len)
+                        hot_pos_np = np.arange(hot_start, int(layer_cache.offset), dtype=np.int64)
+                    else:
+                        hot_pos_np = hpos.detach().cpu().numpy().astype(np.int64, copy=False)
+                    written = _scatter_device_chunk(hc, hpe, hot_pos_np)
+                    if is_cuda_target:
+                        pcie_bytes_transferred += written * (d_c + d_pe) * elem_size
+
+            restored_count = int(restored_mask_np.sum()) if restored_mask_np is not None else 0
+            if restored_count != expected_restore_tokens:
+                raise RuntimeError(
+                    f"Short restore for request_id={req_id!r} layer={layer_name!r}: "
+                    f"restored {restored_count} tokens, expected {expected_restore_tokens} "
+                    f"for range [{start_pos}, {end_pos})"
+                )
+
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            blocks_scattered = len(touched_phys_blocks)
+            full_reload_bytes = int(n_restore * (d_c + d_pe) * elem_size)
+            stats: dict[str, Any] = {
+                "mode": "full_restore",
+                "layer_name": layer_name,
+                "layer_idx": layer_idx,
+                "request_id": req_id,
+                "start_pos": start_pos,
+                "end_pos": end_pos,
+                "num_computed_tokens": start_pos,
+                "tokens_restored": restored_count,
+                "blocks_scattered": blocks_scattered,
+                "block_size": block_size,
+                "tensors_materialized": materialize_outputs,
+                "n_sink": layer_cache.n_sink,
+                "n_hot": layer_cache.hot_len,
+                "n_cold": layer_cache.n_cold,
+                "n_total_blocks": layer_cache.n_blocks,
+                "n_cand_blocks": cold_blocks_read,
+                "prune_ratio": (
+                    1.0 - float(cold_blocks_read) / float(layer_cache.n_blocks)
+                    if layer_cache.n_blocks > 0
+                    else 0.0
+                ),
+                "nvme_blk_bytes_read": nvme_blk_bytes_read,
+                "pcie_bytes_transferred": pcie_bytes_transferred,
+                "full_reload_bytes": full_reload_bytes,
+                "host_bytes": layer_cache.host_bytes(),
+                "disk_bytes": layer_cache.disk_bytes(),
+                "load_ms": elapsed_ms,
+            }
+            if materialize_outputs:
+                assert out_c is not None and out_pe is not None
+                out_pos = torch.arange(start_pos, end_pos, device=target_device, dtype=torch.int32)
+                return out_c, out_pe, out_pos, stats
+            return (
+                torch.empty((0, d_c), device=target_device, dtype=target_dtype),
+                torch.empty((0, d_pe), device=target_device, dtype=target_dtype),
+                torch.empty((0,), device=target_device, dtype=torch.int32),
+                stats,
+            )
 
     @torch.no_grad()
     def _run_dc_box_demand_layer(
@@ -3641,6 +4081,15 @@ class HorizonKVConnector(KVConnectorBase_V1):
         max_cand_blocks: Optional[int],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, Any]]:
         key = (req_id, layer_name)
+        if q_nope_abs is None and q_pe is None and key in self._pending_load_futures:
+            fut, target_dev = self._pending_load_futures.pop(key)
+            res, ev = fut.result()
+            if ev is not None and target_dev is not None and target_dev.type == "cuda":
+                torch.cuda.current_stream(target_dev).wait_event(ev)
+            if res[3].get("mode") == "full_restore" and not res[3].get("tensors_materialized", True):
+                self._completed_full_restore_stats[key] = res[3]
+            return res
+
         if q_nope_abs is None and q_pe is None and key in self._staged_layer_outputs:
             res = self._staged_layer_outputs.pop(key)
             if res[3].get("mode") == "full_restore" and not res[3].get("tensors_materialized", True):
@@ -3789,7 +4238,52 @@ class HorizonKVConnector(KVConnectorBase_V1):
                     active.skipped_partial_prefix = True
                     continue
             if int(c_kv.shape[0]) > 0:
-                active.session[layer_idx].update(c_kv, k_pe)
+                if self.config.async_save:
+                    self._enqueue_async_layer_save(active, layer_idx, c_kv, k_pe)
+                else:
+                    active.session[layer_idx].update(c_kv, k_pe)
+
+    def _enqueue_async_layer_save(
+        self,
+        active: _ActiveSaveSession,
+        layer_idx: int,
+        c_kv: torch.Tensor,
+        k_pe: torch.Tensor,
+    ) -> None:
+        """Stage `(c_kv, k_pe)` off the forward thread via a dedicated CUDA D2H stream and save worker."""
+        prev_fut = active.pending_layer_futures.get(layer_idx)
+        d2h_ev: Optional[torch.cuda.Event] = None
+        if c_kv.device.type == "cuda":
+            dev = c_kv.device
+            d2h_stream = self._get_cuda_d2h_stream(dev)
+            cur_stream = torch.cuda.current_stream(dev)
+            d2h_stream.wait_stream(cur_stream)
+            with torch.cuda.stream(d2h_stream):
+                c_src = c_kv.detach().contiguous()
+                pe_src = k_pe.detach().contiguous()
+                c_host = torch.empty(c_src.shape, dtype=c_src.dtype, device="cpu", pin_memory=True)
+                pe_host = torch.empty(pe_src.shape, dtype=pe_src.dtype, device="cpu", pin_memory=True)
+                c_host.copy_(c_src, non_blocking=True)
+                pe_host.copy_(pe_src, non_blocking=True)
+                d2h_ev = torch.cuda.Event()
+                d2h_ev.record(d2h_stream)
+            # Keep source tensors alive on d2h_stream until copy completes
+            c_kv.record_stream(d2h_stream)
+            k_pe.record_stream(d2h_stream)
+            c_src.record_stream(d2h_stream)
+            pe_src.record_stream(d2h_stream)
+        else:
+            c_host = c_kv.detach().clone()
+            pe_host = k_pe.detach().clone()
+
+        def _worker() -> None:
+            if prev_fut is not None:
+                prev_fut.result()
+            if d2h_ev is not None:
+                d2h_ev.synchronize()
+            active.session[layer_idx].update(c_host, pe_host)
+
+        active.pending_layer_futures[layer_idx] = self._get_save_pool().submit(_worker)
 
     def _resolve_save_specs_for_layer(
         self,
@@ -3902,6 +4396,7 @@ class HorizonKVConnector(KVConnectorBase_V1):
                 "box_index_mode": self.config.box_index_mode,
                 "tier_policy": self.config.tier_policy,
                 "host_ram_budget_mib": self.config.host_ram_budget_mib,
+                "use_o_direct": self.config.use_o_direct,
             },
         )
         sess = TorchHorizonMLASession(
@@ -4181,35 +4676,71 @@ class HorizonKVConnector(KVConnectorBase_V1):
         if kv_3d.shape[-1] != d_c + d_pe:
             raise ValueError(f"Expected last dim {d_c + d_pe}, got {kv_3d.shape[-1]}")
 
+        def _get_cached_block_idx(blks: list[int], dev: torch.device) -> torch.Tensor:
+            key = (spec.request_id, str(dev), tuple(blks))
+            cached = self._step_block_idx_cache.get(key)
+            if cached is None:
+                cached = torch.tensor(blks, device=dev, dtype=torch.long)
+                self._step_block_idx_cache[key] = cached
+            return cached
+
         def _slice_slot_mapping() -> torch.Tensor:
+            sm_key = (spec.request_id, id(slot_mapping), str(kv_3d.device))
+            cached_entry = self._step_slot_map_cache.get(sm_key)
+            if cached_entry is not None and cached_entry[0] is slot_mapping:
+                return cached_entry[1]
             if isinstance(slot_mapping, dict):
                 if spec.request_id not in slot_mapping:
                     raise KeyError(
                         f"request_id={spec.request_id!r} missing from per-request slot_mapping dict"
                     )
                 sm_raw = slot_mapping[spec.request_id]
-                sm_loc = (
-                    sm_raw.to(device=kv_3d.device, dtype=torch.long).reshape(-1)
-                    if isinstance(sm_raw, torch.Tensor)
-                    else torch.tensor(sm_raw, device=kv_3d.device, dtype=torch.long).reshape(-1)
-                )
+                if isinstance(sm_raw, torch.Tensor) and sm_raw.device.type == "cuda":
+                    sm_loc = sm_raw.to(dtype=torch.long).reshape(-1)
+                    res = sm_loc[sm_loc >= 0]
+                else:
+                    sm_np = (
+                        sm_raw.detach().cpu().numpy().reshape(-1).astype(np.int64, copy=False)
+                        if isinstance(sm_raw, torch.Tensor)
+                        else np.asarray(sm_raw, dtype=np.int64).reshape(-1)
+                    )
+                    res = torch.from_numpy(np.ascontiguousarray(sm_np[sm_np >= 0])).to(
+                        device=kv_3d.device, dtype=torch.long
+                    )
             else:
-                sm_full = (
-                    slot_mapping.to(device=kv_3d.device, dtype=torch.long).reshape(-1)
-                    if isinstance(slot_mapping, torch.Tensor)
-                    else torch.tensor(slot_mapping, device=kv_3d.device, dtype=torch.long).reshape(-1)
-                )
-                tok_range = self._resolve_request_token_range(
-                    spec=spec,
-                    spec_idx=spec_idx,
-                    save_specs=save_specs,
-                    attn_metadata=attn_metadata,
-                    kwargs=kwargs,
-                    total_len=int(sm_full.numel()),
-                )
-                # CRITICAL: slice [req_tok_start : req_tok_end] BEFORE filtering padding (-1) slots!
-                sm_loc = sm_full[tok_range[0] : tok_range[1]] if tok_range is not None else sm_full
-            return sm_loc[sm_loc >= 0]
+                if isinstance(slot_mapping, torch.Tensor) and slot_mapping.device.type == "cuda":
+                    sm_full = slot_mapping.to(dtype=torch.long).reshape(-1)
+                    tok_range = self._resolve_request_token_range(
+                        spec=spec,
+                        spec_idx=spec_idx,
+                        save_specs=save_specs,
+                        attn_metadata=attn_metadata,
+                        kwargs=kwargs,
+                        total_len=int(sm_full.numel()),
+                    )
+                    sm_loc = sm_full[tok_range[0] : tok_range[1]] if tok_range is not None else sm_full
+                    res = sm_loc[sm_loc >= 0]
+                else:
+                    sm_full_np = (
+                        slot_mapping.detach().cpu().numpy().reshape(-1).astype(np.int64, copy=False)
+                        if isinstance(slot_mapping, torch.Tensor)
+                        else np.asarray(slot_mapping, dtype=np.int64).reshape(-1)
+                    )
+                    tok_range = self._resolve_request_token_range(
+                        spec=spec,
+                        spec_idx=spec_idx,
+                        save_specs=save_specs,
+                        attn_metadata=attn_metadata,
+                        kwargs=kwargs,
+                        total_len=int(sm_full_np.size),
+                    )
+                    # CRITICAL: slice [req_tok_start : req_tok_end] BEFORE filtering padding (-1) slots!
+                    sm_loc_np = sm_full_np[tok_range[0] : tok_range[1]] if tok_range is not None else sm_full_np
+                    res = torch.from_numpy(np.ascontiguousarray(sm_loc_np[sm_loc_np >= 0])).to(
+                        device=kv_3d.device, dtype=torch.long
+                    )
+            self._step_slot_map_cache[sm_key] = (slot_mapping, res)
+            return res
 
         # Partial GPU prefix hit: recover the full [0 .. num_computed + num_scheduled) prefix
         # from paged block_ids when available; otherwise NEVER shift tail tokens to pos 0!
@@ -4234,7 +4765,7 @@ class HorizonKVConnector(KVConnectorBase_V1):
                         f"Full prefix length {full_len} exceeds len(spec.token_ids)={len(spec.token_ids)} "
                         f"for request_id={spec.request_id!r}"
                     )
-                idx_t = torch.tensor(block_ids, device=kv_3d.device, dtype=torch.long)
+                idx_t = _get_cached_block_idx(block_ids, kv_3d.device)
                 gathered = kv_3d[idx_t].reshape(-1, d_c + d_pe)[:full_len]
                 c_out, pe_out = torch.split(gathered, [d_c, d_pe], dim=-1)
                 return c_out, pe_out, True
@@ -4249,7 +4780,7 @@ class HorizonKVConnector(KVConnectorBase_V1):
             return c_out, pe_out, True
 
         if block_ids:
-            idx_t = torch.tensor(block_ids, device=kv_3d.device, dtype=torch.long)
+            idx_t = _get_cached_block_idx(block_ids, kv_3d.device)
             gathered = kv_3d[idx_t].reshape(-1, d_c + d_pe)
             if num_tokens > 0:
                 gathered = gathered[:num_tokens]
@@ -4305,6 +4836,14 @@ class HorizonKVConnector(KVConnectorBase_V1):
             active = self._active_save_sessions.pop(req_id)
             spec = active.spec
             sdir = Path(spec.session_dir)
+
+            try:
+                self._drain_active_save(active, raise_errors=True)
+            except Exception:
+                active.session.close()
+                if sdir.exists():
+                    shutil.rmtree(sdir, ignore_errors=True)
+                raise
 
             if active.skipped_partial_prefix or active.base_offset > 0:
                 active.session.close()
@@ -4402,6 +4941,8 @@ class HorizonKVConnector(KVConnectorBase_V1):
                 "pre_close_host_bytes": pre_host_bytes,
             }
 
+        self._step_block_idx_cache.clear()
+        self._step_slot_map_cache.clear()
         save_ms = (time.perf_counter() - t0) * 1000.0
         return {
             "sessions_saved": len(saved_details),
