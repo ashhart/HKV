@@ -1559,6 +1559,23 @@ class TorchHorizonMLACache:
         self._tail_ps: Optional[np.ndarray] = None
         self._tail_pos: Optional[np.ndarray] = None
 
+        # Reusable CUDA pinned H2D/D2H staging buffers & background Linux periodic flush state
+        self._bg_flush_fut: Optional[concurrent.futures.Future] = None
+        self._cuda_h2d_cap: int = 0
+        self._cuda_h2d_c: Optional[torch.Tensor] = None
+        self._cuda_h2d_pe: Optional[torch.Tensor] = None
+        self._cuda_h2d_cs: Optional[torch.Tensor] = None
+        self._cuda_h2d_ps: Optional[torch.Tensor] = None
+        self._cuda_h2d_pos: Optional[torch.Tensor] = None
+        self._cuda_h2d_ev: Optional[torch.cuda.Event] = None
+        self._cuda_h2d_in_use: bool = False
+        self._cuda_d2h_cap: int = 0
+        self._cuda_d2h_c: Optional[torch.Tensor] = None
+        self._cuda_d2h_pe: Optional[torch.Tensor] = None
+        self._cuda_d2h_cs: Optional[torch.Tensor] = None
+        self._cuda_d2h_ps: Optional[torch.Tensor] = None
+        self._cuda_d2h_pos: Optional[torch.Tensor] = None
+
         # Per-query telemetry (populated on every query_cold call)
         self.last_query_stats: dict[str, int | float] = {}
 
@@ -1830,20 +1847,35 @@ class TorchHorizonMLACache:
             d_blk = root_dir / f"{tag}.mla.blk"
             d_box = root_dir / f"{tag}.mla.box"
             d_sbox = (root_dir / f"{tag}.mla.sbox") if need_sbox else None
-            bfd = _open_tracked(d_blk, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            allow_dio = self._should_use_direct_io(root_dir)
+            bfd = self._open_layer_fd(
+                d_blk, readonly=False, truncate=True, drop_cache=True, allow_o_direct=allow_dio
+            )
             xfd = -1
             sfd = -1
             try:
-                xfd = _open_tracked(d_box, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+                xfd = self._open_layer_fd(
+                    d_box,
+                    readonly=False,
+                    truncate=True,
+                    drop_cache=self.evict_box_page_cache,
+                    allow_o_direct=allow_dio,
+                )
                 if d_sbox is not None:
-                    sfd = _open_tracked(d_sbox, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+                    sfd = self._open_layer_fd(
+                        d_sbox,
+                        readonly=False,
+                        truncate=True,
+                        drop_cache=self.evict_box_page_cache,
+                        allow_o_direct=allow_dio,
+                    )
                 return d_blk, d_box, d_sbox, bfd, xfd, sfd
             except Exception:
                 if sfd >= 0:
-                    _close_tracked(sfd)
+                    self._close_layer_fd(sfd, sync=False)
                 if xfd >= 0:
-                    _close_tracked(xfd)
-                _close_tracked(bfd)
+                    self._close_layer_fd(xfd, sync=False)
+                self._close_layer_fd(bfd, sync=False)
                 d_blk.unlink(missing_ok=True)
                 d_box.unlink(missing_ok=True)
                 if d_sbox is not None:
@@ -1867,14 +1899,47 @@ class TorchHorizonMLACache:
             # sessions from the same saved snapshot NEVER reuse a GCM nonce!
             self._delta_session_cipher = L4SessionCipher(master_key=None, ephemeral=True)
             self._delta_layer_cipher = self._delta_session_cipher.for_layer(self._layer_cipher.layer_idx)
-        _enable_direct_io_hints(self._delta_blk_fd)
-        if self.evict_box_page_cache:
-            _enable_direct_io_hints(self._delta_box_fd)
-            if self._delta_sbox_fd >= 0:
-                _enable_direct_io_hints(self._delta_sbox_fd)
+
+    def _drain_bg_flush(self) -> None:
+        fut = getattr(self, "_bg_flush_fut", None)
+        if fut is not None:
+            self._bg_flush_fut = None
+            concurrent.futures.wait([fut])
+            try:
+                fut.result()
+            except Exception:
+                pass
+
+    def _submit_bg_flush(self) -> None:
+        prev = getattr(self, "_bg_flush_fut", None)
+        if prev is not None and not prev.done():
+            return
+        targets: list[tuple[int, bool]] = []
+        if not self._base_readonly:
+            if self._blk_fd >= 0 and self._blk_fd not in self._dio_by_fd:
+                targets.append((self._blk_fd, True))
+            if self._box_fd >= 0 and self._box_fd not in self._dio_by_fd:
+                targets.append((self._box_fd, self.evict_box_page_cache))
+            if self._sbox_fd >= 0 and self._sbox_fd not in self._dio_by_fd:
+                targets.append((self._sbox_fd, self.evict_box_page_cache))
+        if self._delta_blk_fd >= 0 and self._delta_blk_fd not in self._dio_by_fd:
+            targets.append((self._delta_blk_fd, True))
+        if self._delta_box_fd >= 0 and self._delta_box_fd not in self._dio_by_fd:
+            targets.append((self._delta_box_fd, self.evict_box_page_cache))
+        if self._delta_sbox_fd >= 0 and self._delta_sbox_fd not in self._dio_by_fd:
+            targets.append((self._delta_sbox_fd, self.evict_box_page_cache))
+        if not targets:
+            return
+
+        def _do_bg_flush() -> None:
+            for fd, drop in targets:
+                _fdatasync_and_drop_cache(fd, drop_cache=drop)
+
+        self._bg_flush_fut = _get_nvme_pool().submit(_do_bg_flush)
 
     def flush(self) -> None:
         """Flush NVMe file descriptors and evict Linux OS page cache."""
+        self._drain_bg_flush()
         if not self._base_readonly:
             if self._blk_fd >= 0:
                 self._fd_fdatasync(self._blk_fd, drop_cache=True)
@@ -1928,6 +1993,20 @@ class TorchHorizonMLACache:
     def close(self) -> None:
         """Close NVMe file descriptors; unlinks base files only if `unlink_on_close=True`."""
         self._drain_prefetch()
+        self._drain_bg_flush()
+        self._cuda_h2d_c = None
+        self._cuda_h2d_pe = None
+        self._cuda_h2d_cs = None
+        self._cuda_h2d_ps = None
+        self._cuda_h2d_pos = None
+        self._cuda_h2d_cap = 0
+        self._cuda_h2d_in_use = False
+        self._cuda_d2h_c = None
+        self._cuda_d2h_pe = None
+        self._cuda_d2h_cs = None
+        self._cuda_d2h_ps = None
+        self._cuda_d2h_pos = None
+        self._cuda_d2h_cap = 0
         self._invalidate_resident_index()
         self._ram_boxes = None
         self._ram_boxes_n = 0
@@ -2504,10 +2583,11 @@ class TorchHorizonMLACache:
             self._n_blocks += cnt
             w3 = self._append_sboxes_from_l1(boxes, prev_nb, active_cipher)
 
-            if _IS_LINUX:
+            if _IS_LINUX and not self.o_direct_active:
                 self._bytes_since_linux_sync += w1 + w2 + w3
                 if self._bytes_since_linux_sync >= _LINUX_SYNC_INTERVAL_BYTES:
-                    self.flush()
+                    self._bytes_since_linux_sync = 0
+                    self._submit_bg_flush()
 
     def _pread_sbox_range(self, sb0: int, cnt: int) -> bytes:
         """Read (and authenticate/decrypt if encrypted) contiguous super-box range `[sb0, sb0 + cnt)` across base + delta fds."""
@@ -2815,6 +2895,7 @@ class TorchHorizonMLACache:
         if self.is_disk or self._spill_disk_path is None:
             return
         self._drain_prefetch()
+        self._drain_bg_flush()
         self._invalidate_resident_index()
 
         n_existing = int(self._n_cold)
@@ -3010,6 +3091,109 @@ class TorchHorizonMLACache:
                     self.box_index_mode = "disk"
                     self._invalidate_resident_index()
 
+    def _ensure_cuda_h2d_stage(self, rows: int) -> None:
+        if self._cuda_h2d_in_use and self._cuda_h2d_ev is not None:
+            self._cuda_h2d_ev.synchronize()
+            self._cuda_h2d_in_use = False
+        if rows <= self._cuda_h2d_cap:
+            return
+        cap = max(rows, self._cuda_h2d_cap * 2 if self._cuda_h2d_cap > 0 else max(256, rows))
+        with torch.cuda.device(self.device):
+            self._cuda_h2d_c = torch.empty((cap, self.d_c), dtype=torch.int8, device="cpu", pin_memory=True)
+            self._cuda_h2d_pe = torch.empty((cap, self.d_pe), dtype=torch.int8, device="cpu", pin_memory=True)
+            self._cuda_h2d_cs = torch.empty((cap,), dtype=torch.float16, device="cpu", pin_memory=True)
+            self._cuda_h2d_ps = torch.empty((cap,), dtype=torch.float16, device="cpu", pin_memory=True)
+            self._cuda_h2d_pos = torch.empty((cap,), dtype=torch.int32, device="cpu", pin_memory=True)
+            if self._cuda_h2d_ev is None:
+                self._cuda_h2d_ev = torch.cuda.Event()
+        self._cuda_h2d_cap = cap
+
+    def _stage_int8_to_device(
+        self,
+        c_i8: np.ndarray | torch.Tensor,
+        pe_i8: np.ndarray | torch.Tensor,
+        cs: np.ndarray | torch.Tensor,
+        ps: np.ndarray | torch.Tensor,
+        pos: Optional[np.ndarray | torch.Tensor] = None,
+        *,
+        target_device: Optional[torch.device] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Transfer int8/fp16 cold payloads to `target_device` via reusable CUDA pinned staging."""
+        dev = self.device if target_device is None else target_device
+        m = int(c_i8.shape[0])
+        if m == 0:
+            return (
+                torch.empty((0, self.d_c), device=dev, dtype=torch.int8),
+                torch.empty((0, self.d_pe), device=dev, dtype=torch.int8),
+                torch.empty((0,), device=dev, dtype=torch.float32),
+                torch.empty((0,), device=dev, dtype=torch.float32),
+                torch.empty((0,), device=dev, dtype=torch.int32) if pos is not None else None,
+            )
+        if dev.type == "cuda" and self.pin_memory and torch.cuda.is_available():
+            self._ensure_cuda_h2d_stage(m)
+            assert (
+                self._cuda_h2d_c is not None
+                and self._cuda_h2d_pe is not None
+                and self._cuda_h2d_cs is not None
+                and self._cuda_h2d_ps is not None
+                and self._cuda_h2d_pos is not None
+                and self._cuda_h2d_ev is not None
+            )
+            if isinstance(c_i8, torch.Tensor):
+                self._cuda_h2d_c[:m].copy_(c_i8)
+                self._cuda_h2d_pe[:m].copy_(pe_i8)
+                self._cuda_h2d_cs[:m].copy_(cs)
+                self._cuda_h2d_ps[:m].copy_(ps)
+                if pos is not None:
+                    self._cuda_h2d_pos[:m].copy_(pos)
+            else:
+                self._cuda_h2d_c[:m].numpy()[:] = c_i8
+                self._cuda_h2d_pe[:m].numpy()[:] = pe_i8
+                self._cuda_h2d_cs[:m].numpy()[:] = cs
+                self._cuda_h2d_ps[:m].numpy()[:] = ps
+                if pos is not None:
+                    self._cuda_h2d_pos[:m].numpy()[:] = pos
+            with torch.cuda.device(dev):
+                c_t = self._cuda_h2d_c[:m].to(device=dev, non_blocking=True)
+                pe_t = self._cuda_h2d_pe[:m].to(device=dev, non_blocking=True)
+                cs_t = self._cuda_h2d_cs[:m].to(device=dev, non_blocking=True).to(torch.float32)
+                ps_t = self._cuda_h2d_ps[:m].to(device=dev, non_blocking=True).to(torch.float32)
+                pos_t = (
+                    self._cuda_h2d_pos[:m].to(device=dev, non_blocking=True)
+                    if pos is not None
+                    else None
+                )
+                self._cuda_h2d_ev.record(torch.cuda.current_stream(dev))
+                self._cuda_h2d_in_use = True
+            return c_t, pe_t, cs_t, ps_t, pos_t
+
+        c_src = c_i8 if isinstance(c_i8, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(c_i8))
+        pe_src = pe_i8 if isinstance(pe_i8, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(pe_i8))
+        cs_src = cs if isinstance(cs, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(cs))
+        ps_src = ps if isinstance(ps, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(ps))
+        c_t = c_src.to(device=dev)
+        pe_t = pe_src.to(device=dev)
+        cs_t = cs_src.to(device=dev, dtype=torch.float32)
+        ps_t = ps_src.to(device=dev, dtype=torch.float32)
+        if pos is None:
+            pos_t = None
+        else:
+            p_src = pos if isinstance(pos, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(pos))
+            pos_t = p_src.to(device=dev, dtype=torch.int32)
+        return c_t, pe_t, cs_t, ps_t, pos_t
+
+    def _ensure_cuda_d2h_stage(self, rows: int) -> None:
+        if rows <= self._cuda_d2h_cap:
+            return
+        cap = max(rows, self._cuda_d2h_cap * 2 if self._cuda_d2h_cap > 0 else max(256, rows))
+        with torch.cuda.device(self.device):
+            self._cuda_d2h_c = torch.empty((cap, self.d_c), dtype=torch.int8, device="cpu", pin_memory=True)
+            self._cuda_d2h_pe = torch.empty((cap, self.d_pe), dtype=torch.int8, device="cpu", pin_memory=True)
+            self._cuda_d2h_cs = torch.empty((cap,), dtype=torch.float16, device="cpu", pin_memory=True)
+            self._cuda_d2h_ps = torch.empty((cap,), dtype=torch.float16, device="cpu", pin_memory=True)
+            self._cuda_d2h_pos = torch.empty((cap,), dtype=torch.int32, device="cpu", pin_memory=True)
+        self._cuda_d2h_cap = cap
+
     def _evict_to_cold(
         self,
         c_ev: torch.Tensor,
@@ -3018,6 +3202,42 @@ class TorchHorizonMLACache:
     ) -> None:
         m = int(c_ev.shape[0])
         if m == 0:
+            return
+        if c_ev.device.type == "cuda" and self.pin_memory and torch.cuda.is_available():
+            # Batch all 5 D2H transfers (c_i8, pe_i8, cs, ps, pos) into reusable pinned buffers with 1 sync!
+            cf = c_ev.detach().to(torch.float32)
+            c_sc = (cf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(
+                min=_FP16_MIN_POS_F, max=_FP16_MAX_F
+            ).to(torch.float16)
+            c_q = torch.round(cf / c_sc.to(torch.float32)).clamp(-127.0, 127.0).to(torch.int8)
+
+            pf = pe_ev.detach().to(torch.float32)
+            pe_sc = (pf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(
+                min=_FP16_MIN_POS_F, max=_FP16_MAX_F
+            ).to(torch.float16)
+            pe_q = torch.round(pf / pe_sc.to(torch.float32)).clamp(-127.0, 127.0).to(torch.int8)
+
+            self._ensure_cuda_d2h_stage(m)
+            assert (
+                self._cuda_d2h_c is not None
+                and self._cuda_d2h_pe is not None
+                and self._cuda_d2h_cs is not None
+                and self._cuda_d2h_ps is not None
+                and self._cuda_d2h_pos is not None
+            )
+            self._cuda_d2h_c[:m].copy_(c_q, non_blocking=True)
+            self._cuda_d2h_pe[:m].copy_(pe_q, non_blocking=True)
+            self._cuda_d2h_cs[:m].copy_(c_sc.squeeze(-1), non_blocking=True)
+            self._cuda_d2h_ps[:m].copy_(pe_sc.squeeze(-1), non_blocking=True)
+            self._cuda_d2h_pos[:m].copy_(pos_ev.detach().to(torch.int32), non_blocking=True)
+            torch.cuda.current_stream(c_ev.device).synchronize()
+            self._append_cold_int8(
+                self._cuda_d2h_c[:m].numpy(),
+                self._cuda_d2h_pe[:m].numpy(),
+                self._cuda_d2h_cs[:m].numpy(),
+                self._cuda_d2h_ps[:m].numpy(),
+                self._cuda_d2h_pos[:m].numpy(),
+            )
             return
         c_i8, cs_f16 = _quant_int8_rows_torch(c_ev)
         pe_i8, ps_f16 = _quant_int8_rows_torch(pe_ev)
@@ -3255,6 +3475,7 @@ class TorchHorizonMLACache:
     def truncate(self, n: int) -> None:
         """Roll cache back to exactly `n` tokens, draining any in-flight prefetch before touching fds."""
         self._drain_prefetch()
+        self._drain_bg_flush()
         self._dec_c = None
         self._dec_pe = None
         self._dec_pos = None
@@ -4342,14 +4563,9 @@ class TorchHorizonMLACache:
                 ps = np.concatenate(ps_l, axis=0)
                 pos = np.concatenate(p_l, axis=0)
 
-        # Transfer compact int8 + fp16 scales to device and dequantize on-device
-        non_blocking = self.device.type == "cuda"
-        c_t = torch.from_numpy(c_i8).to(device=self.device, non_blocking=non_blocking)
-        pe_t = torch.from_numpy(pe_i8).to(device=self.device, non_blocking=non_blocking)
-        cs_t = torch.from_numpy(cs).to(device=self.device, dtype=torch.float32, non_blocking=non_blocking)
-        ps_t = torch.from_numpy(ps).to(device=self.device, dtype=torch.float32, non_blocking=non_blocking)
-        pos_t = torch.from_numpy(pos).to(device=self.device, dtype=torch.int32, non_blocking=non_blocking)
-
+        # Transfer compact int8 + fp16 scales to device via reusable pinned staging and dequantize on-device
+        c_t, pe_t, cs_t, ps_t, pos_t = self._stage_int8_to_device(c_i8, pe_i8, cs, ps, pos)
+        assert pos_t is not None
         c_out = (c_t.to(torch.float32) * cs_t[:, None]).to(self.dtype)
         pe_out = (pe_t.to(torch.float32) * ps_t[:, None]).to(self.dtype)
         return c_out, pe_out, pos_t, extra_blk_bytes
@@ -4515,6 +4731,7 @@ class TorchHorizonMLACache:
             blk_cache = {int(b): blks_data[i] for i, b in enumerate(cand_blks.tolist())}
 
             c_parts, pe_parts, cs_parts, ps_parts, gidx_parts, pos_parts = [], [], [], [], [], []
+            need_pos_cand = (kpm_np is not None) or is_cuda_dev
             if cand_blks.size > 0:
                 c_parts.append(blks_data["c"].reshape(-1, self.d_c))
                 pe_parts.append(blks_data["pe"].reshape(-1, self.d_pe))
@@ -4523,7 +4740,7 @@ class TorchHorizonMLACache:
                 gidx_parts.append(
                     (cand_blks[:, None] * B + np.arange(B, dtype=np.int32)[None, :]).reshape(-1)
                 )
-                if kpm_np is not None:
+                if need_pos_cand:
                     pos_parts.append(blks_data["pos"].reshape(-1))
             if self._tail_n > 0:
                 tn = self._tail_n
@@ -4532,7 +4749,7 @@ class TorchHorizonMLACache:
                 cs_parts.append(self._tail_cs[:tn])
                 ps_parts.append(self._tail_ps[:tn])
                 gidx_parts.append(np.arange(self._n_blocks * B, n, dtype=np.int32))
-                if kpm_np is not None:
+                if need_pos_cand:
                     pos_parts.append(self._tail_pos[:tn])
 
             c_cand = c_parts[0] if len(c_parts) == 1 else np.concatenate(c_parts, axis=0)
@@ -4542,7 +4759,7 @@ class TorchHorizonMLACache:
             gidx_cand = gidx_parts[0] if len(gidx_parts) == 1 else np.concatenate(gidx_parts, axis=0)
             pos_cand = (
                 (pos_parts[0] if len(pos_parts) == 1 else np.concatenate(pos_parts, axis=0))
-                if kpm_np is not None
+                if need_pos_cand
                 else None
             )
         else:
@@ -4550,6 +4767,7 @@ class TorchHorizonMLACache:
             top_b = max(self.box_top_blocks, 2 * kpq, (ttok + B - 1) // B * 2) if self.box_top_blocks > 0 else 0
             nb_ram = n // B
             can_build_ram_idx = True
+            need_pos_cand = (kpm_np is not None) or is_cuda_dev
             if self._ram_boxes_n < nb_ram and self._ram_budget_active():
                 est_idx_cnt = nb_ram + ((nb_ram // self.sbox_size) if self.sbox_size > 1 else 0)
                 if self._ram_cap * self._tok_bytes + est_idx_cnt * self._box_bytes > self._ram_budget_bytes:
@@ -4583,7 +4801,7 @@ class TorchHorizonMLACache:
                 pe_cand = self._ram_pe[gidx_cand]
                 cs_cand = self._ram_cs[gidx_cand]
                 ps_cand = self._ram_ps[gidx_cand]
-                pos_cand = self._ram_pos[gidx_cand] if kpm_np is not None else None
+                pos_cand = self._ram_pos[gidx_cand] if need_pos_cand else None
             else:
                 n_cand_blocks = self._ram_boxes_n
                 c_cand = self._ram_c[:n]
@@ -4591,7 +4809,7 @@ class TorchHorizonMLACache:
                 cs_cand = self._ram_cs[:n]
                 ps_cand = self._ram_ps[:n]
                 gidx_cand = np.arange(n, dtype=np.int32)
-                pos_cand = self._ram_pos[:n] if kpm_np is not None else None
+                pos_cand = self._ram_pos[:n] if need_pos_cand else None
 
         cand_valid_np: Optional[np.ndarray] = None
         if kpm_np is not None and pos_cand is not None:
@@ -4609,7 +4827,18 @@ class TorchHorizonMLACache:
         mm_dtype = _matmul_dtype_for_device(score_dev)
         qc_s = qc_2.to(device=score_dev, dtype=mm_dtype)
         qp_s = qp_2.to(device=score_dev, dtype=mm_dtype)
-        candidate_h2d_bytes = int(nc * self._pcie_tok_int8_bytes) if score_dev.type == "cuda" else 0
+        reuse_gpu_cand = bool(
+            is_cuda_dev
+            and score_dev == self.device
+            and 0 < nc <= chunk_toks
+            and pos_cand is not None
+        )
+        cached_gpu_cand: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
+        candidate_h2d_bytes = (
+            int(nc * (self._pcie_tok_int8_bytes + (4 if reuse_gpu_cand else 0)))
+            if score_dev.type == "cuda"
+            else 0
+        )
 
         def _merge_topk_chunks(
             tv: list[np.ndarray], ti: list[np.ndarray]
@@ -4674,10 +4903,19 @@ class TorchHorizonMLACache:
             per_q_ti: list[list[np.ndarray]] = [[] for _ in range(L_q)]
             for s0 in range(0, nc, chunk_toks):
                 s1 = min(s0 + chunk_toks, nc)
-                c_blk = torch.from_numpy(np.ascontiguousarray(c_cand[s0:s1])).to(device=score_dev, dtype=mm_dtype)
-                pe_blk = torch.from_numpy(np.ascontiguousarray(pe_cand[s0:s1])).to(device=score_dev, dtype=mm_dtype)
-                cs_blk = torch.from_numpy(np.ascontiguousarray(cs_cand[s0:s1])).to(device=score_dev, dtype=torch.float32)
-                ps_blk = torch.from_numpy(np.ascontiguousarray(ps_cand[s0:s1])).to(device=score_dev, dtype=torch.float32)
+                pos_slice = pos_cand[s0:s1] if (reuse_gpu_cand and pos_cand is not None) else None
+                c_i8_d, pe_i8_d, cs_blk, ps_blk, pos_d = self._stage_int8_to_device(
+                    c_cand[s0:s1],
+                    pe_cand[s0:s1],
+                    cs_cand[s0:s1],
+                    ps_cand[s0:s1],
+                    pos_slice,
+                    target_device=score_dev,
+                )
+                if reuse_gpu_cand and pos_d is not None:
+                    cached_gpu_cand = (c_i8_d, pe_i8_d, cs_blk, ps_blk, pos_d)
+                c_blk = c_i8_d.to(dtype=mm_dtype)
+                pe_blk = pe_i8_d.to(dtype=mm_dtype)
 
                 lg = (
                     torch.matmul(qc_s, c_blk.T).float() * cs_blk[None, :]
@@ -4719,10 +4957,19 @@ class TorchHorizonMLACache:
             for s0 in range(0, nc, chunk_toks):
                 s1 = min(s0 + chunk_toks, nc)
                 cnt = s1 - s0
-                c_blk = torch.from_numpy(np.ascontiguousarray(c_cand[s0:s1])).to(device=score_dev, dtype=mm_dtype)
-                pe_blk = torch.from_numpy(np.ascontiguousarray(pe_cand[s0:s1])).to(device=score_dev, dtype=mm_dtype)
-                cs_blk = torch.from_numpy(np.ascontiguousarray(cs_cand[s0:s1])).to(device=score_dev, dtype=torch.float32)
-                ps_blk = torch.from_numpy(np.ascontiguousarray(ps_cand[s0:s1])).to(device=score_dev, dtype=torch.float32)
+                pos_slice = pos_cand[s0:s1] if (reuse_gpu_cand and pos_cand is not None) else None
+                c_i8_d, pe_i8_d, cs_blk, ps_blk, pos_d = self._stage_int8_to_device(
+                    c_cand[s0:s1],
+                    pe_cand[s0:s1],
+                    cs_cand[s0:s1],
+                    ps_cand[s0:s1],
+                    pos_slice,
+                    target_device=score_dev,
+                )
+                if reuse_gpu_cand and pos_d is not None:
+                    cached_gpu_cand = (c_i8_d, pe_i8_d, cs_blk, ps_blk, pos_d)
+                c_blk = c_i8_d.to(dtype=mm_dtype)
+                pe_blk = pe_i8_d.to(dtype=mm_dtype)
 
                 lg = (
                     torch.matmul(qc_s, c_blk.T).float() * cs_blk[None, :]
@@ -4777,16 +5024,56 @@ class TorchHorizonMLACache:
                 else None
             )
 
-        c_out, pe_out, pos_out, extra_blk_bytes = self._gather_cold_indices(sel, cached_blks=blk_cache)
+        extra_blk_bytes = 0
+        n_sel = int(sel.size)
+        n_gpu_reused = 0
+        if cached_gpu_cand is not None and n_sel > 0:
+            # Reuse Stage-2 GPU-resident int8 candidates directly (eliminating duplicate PCIe H2D!)
+            c_i8_gpu, pe_i8_gpu, cs_gpu, ps_gpu, pos_gpu = cached_gpu_cand
+            loc = np.searchsorted(gidx_cand, sel)
+            in_cand = (loc < gidx_cand.size) & (gidx_cand[np.minimum(loc, gidx_cand.size - 1)] == sel)
+            n_gpu_reused = int(in_cand.sum())
+            if n_gpu_reused == n_sel:
+                idx_t = torch.from_numpy(loc.astype(np.int64, copy=False)).to(device=self.device)
+                c_out = (c_i8_gpu.index_select(0, idx_t).to(torch.float32) * cs_gpu.index_select(0, idx_t)[:, None]).to(self.dtype)
+                pe_out = (pe_i8_gpu.index_select(0, idx_t).to(torch.float32) * ps_gpu.index_select(0, idx_t)[:, None]).to(self.dtype)
+                pos_out = pos_gpu.index_select(0, idx_t)
+            elif n_gpu_reused > 0:
+                hit_pos_out = np.flatnonzero(in_cand)
+                miss_pos_out = np.flatnonzero(~in_cand)
+                hit_slots_t = torch.from_numpy(loc[hit_pos_out].astype(np.int64, copy=False)).to(device=self.device)
+                c_hits = (c_i8_gpu.index_select(0, hit_slots_t).to(torch.float32) * cs_gpu.index_select(0, hit_slots_t)[:, None]).to(self.dtype)
+                pe_hits = (pe_i8_gpu.index_select(0, hit_slots_t).to(torch.float32) * ps_gpu.index_select(0, hit_slots_t)[:, None]).to(self.dtype)
+                pos_hits = pos_gpu.index_select(0, hit_slots_t)
+
+                c_miss, pe_miss, pos_miss, extra_blk_bytes = self._gather_cold_indices(
+                    sel[miss_pos_out], cached_blks=blk_cache
+                )
+                c_out = torch.empty((n_sel, self.d_c), device=self.device, dtype=self.dtype)
+                pe_out = torch.empty((n_sel, self.d_pe), device=self.device, dtype=self.dtype)
+                pos_out = torch.empty((n_sel,), device=self.device, dtype=torch.int32)
+                hit_dst_t = torch.from_numpy(hit_pos_out.astype(np.int64, copy=False)).to(device=self.device)
+                miss_dst_t = torch.from_numpy(miss_pos_out.astype(np.int64, copy=False)).to(device=self.device)
+                c_out.index_copy_(0, hit_dst_t, c_hits)
+                pe_out.index_copy_(0, hit_dst_t, pe_hits)
+                pos_out.index_copy_(0, hit_dst_t, pos_hits)
+                c_out.index_copy_(0, miss_dst_t, c_miss)
+                pe_out.index_copy_(0, miss_dst_t, pe_miss)
+                pos_out.index_copy_(0, miss_dst_t, pos_miss)
+            else:
+                c_out, pe_out, pos_out, extra_blk_bytes = self._gather_cold_indices(sel, cached_blks=blk_cache)
+        else:
+            c_out, pe_out, pos_out, extra_blk_bytes = self._gather_cold_indices(sel, cached_blks=blk_cache)
+
         self._last_sel_cold_idx = sel
         verify_ms = (time.perf_counter() - t_v0) * 1000.0
         total_ms = (time.perf_counter() - t0) * 1000.0
 
-        n_sel = int(sel.size)
         selected_payload_bytes = int(n_sel * (self._pcie_tok_int8_bytes + 4))
         selected_dtype_bytes = int(n_sel * (self.d_c + self.d_pe) * self.sink_c.element_size())
-        selected_h2d_bytes = selected_payload_bytes if is_cuda_dev else 0
-        # Honest PCIe H2D accounting: 0 on CPU; exact sum of box + candidate + selected H2D on CUDA!
+        n_miss_h2d = max(0, n_sel - n_gpu_reused)
+        selected_h2d_bytes = int(n_miss_h2d * (self._pcie_tok_int8_bytes + 4)) if is_cuda_dev else 0
+        # Honest PCIe H2D accounting: 0 on CPU; exact sum of box + candidate + non-cached selected H2D on CUDA!
         pcie_total = pcie_box_bytes + candidate_h2d_bytes + selected_h2d_bytes
 
         n_total_blocks = self._n_blocks if self.is_disk else self._ram_boxes_n
@@ -5431,21 +5718,11 @@ class TorchHorizonMLACache:
                     self._async_prefetch_last_wait_ms = wait_ms
                     self._async_prefetch_hits += 1
                     self._refresh_count += 1
-                    # Transfer compact int8 + fp16 scales to self.device on main thread (ZERO cuda:0 leak!) and dequantize on GPU
-                    non_blocking = self.device.type == "cuda"
-                    if non_blocking and self.pin_memory and torch.cuda.is_available():
-                        with torch.cuda.device(self.device):
-                            c_t = c_i8_cpu.pin_memory().to(device=self.device, non_blocking=True)
-                            pe_t = pe_i8_cpu.pin_memory().to(device=self.device, non_blocking=True)
-                            cs_t = cs_cpu.pin_memory().to(device=self.device, dtype=torch.float32, non_blocking=True)
-                            ps_t = ps_cpu.pin_memory().to(device=self.device, dtype=torch.float32, non_blocking=True)
-                            pos_l4 = pos_cpu.pin_memory().to(device=self.device, non_blocking=True)
-                    else:
-                        c_t = c_i8_cpu.to(device=self.device, non_blocking=non_blocking)
-                        pe_t = pe_i8_cpu.to(device=self.device, non_blocking=non_blocking)
-                        cs_t = cs_cpu.to(device=self.device, dtype=torch.float32, non_blocking=non_blocking)
-                        ps_t = ps_cpu.to(device=self.device, dtype=torch.float32, non_blocking=non_blocking)
-                        pos_l4 = pos_cpu.to(device=self.device, non_blocking=non_blocking)
+                    # Transfer compact int8 + fp16 scales via reusable pinned staging (zero per-refresh cudaHostAlloc churn!)
+                    c_t, pe_t, cs_t, ps_t, pos_l4 = self._stage_int8_to_device(
+                        c_i8_cpu, pe_i8_cpu, cs_cpu, ps_cpu, pos_cpu
+                    )
+                    assert pos_l4 is not None
                     c_l4 = (c_t.to(torch.float32) * cs_t[:, None]).to(self.dtype)
                     pe_l4 = (pe_t.to(torch.float32) * ps_t[:, None]).to(self.dtype)
                     # Stitch any newly evicted cold tokens [n_cold_snap, self._n_cold) (typically 1 RAM-tail token, 0 NVMe I/O)
@@ -5802,6 +6079,7 @@ class TorchHorizonMLACache:
     ) -> tuple[dict[str, Any], dict[str, torch.Tensor]]:
         """Persist this layer's `.blk`/`.box`/`.sbox` inside `session_dir` (or `session_dir/rel_prefix`)."""
         self._wait_prefetch_preserve()
+        self._drain_bg_flush()
         if self.encrypt_l4 and dst_layer_cipher is None:
             raise ValueError("Refusing to export an encrypted L4 layer to plaintext.")
         session_dir = Path(session_dir)
@@ -7210,7 +7488,8 @@ class TorchHorizonMLASession:
             layer_metas: list[dict[str, Any]] = []
             all_hot: list[dict[str, torch.Tensor]] = []
 
-            for li, layer in enumerate(self.layers):
+            def _export_sess_layer(li_layer: tuple[int, TorchHorizonMLACache]) -> tuple[int, dict[str, Any], dict[str, torch.Tensor]]:
+                li, layer = li_layer
                 dst_lc = save_cipher.for_layer(li) if save_cipher is not None else None
                 lmeta, lhot = layer._export_layer_state(
                     sdir,
@@ -7220,8 +7499,22 @@ class TorchHorizonMLASession:
                     rel_prefix=cold_rel_prefix,
                 )
                 lmeta["layer_idx"] = li
-                layer_metas.append(lmeta)
-                all_hot.append(lhot)
+                return li, lmeta, lhot
+
+            if len(self.layers) > 1:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(4, len(self.layers)), thread_name_prefix="hkv-sess-save"
+                ) as ex:
+                    results = list(ex.map(_export_sess_layer, enumerate(self.layers)))
+                results.sort(key=lambda r: r[0])
+                for _, lmeta, lhot in results:
+                    layer_metas.append(lmeta)
+                    all_hot.append(lhot)
+            else:
+                for li, layer in enumerate(self.layers):
+                    _, lmeta, lhot = _export_sess_layer((li, layer))
+                    layer_metas.append(lmeta)
+                    all_hot.append(lhot)
 
             hot_file, hot_save_id, hot_sha256 = _save_hot_state(
                 all_hot, sdir, save_cipher, rel_prefix=gen_prefix

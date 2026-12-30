@@ -2868,3 +2868,114 @@ def test_load_session_rejects_mismatched_format_version_multi_layer(tmp_path: Pa
     meta_path.write_text(json.dumps(tampered), encoding="utf-8")
     with pytest.raises(ValueError, match="format_version"):
         TorchHorizonMLASession.load_session(session_dir, device="cpu")
+
+
+def test_o_direct_delta_overlay_and_large_read_parity(tmp_path: Path) -> None:
+    """Resumed sessions with `use_o_direct=True` keep `O_DIRECT` active on delta overlays and
+    preserve exact bytes across >256 KiB reads."""
+    torch.manual_seed(9191)
+    d_c, d_pe, B = 256, 32, 16
+    sink, hot = 16, 64
+    T1 = sink + hot + 1024  # 64 blocks (~300 KiB .mla.blk -> triggers parallel _fd_pread >= 256 KiB)
+    T2 = 512                # +32 delta blocks after resume
+    c_all = torch.randn((T1 + T2, d_c), dtype=torch.bfloat16)
+    pe_all = torch.randn((T1 + T2, d_pe), dtype=torch.bfloat16)
+
+    sdir = tmp_path / "dio_delta_sess"
+    with TorchHorizonMLACache(
+        d_c,
+        d_pe,
+        sink=sink,
+        hot_window=hot,
+        device="cpu",
+        dtype=torch.bfloat16,
+        disk_path=sdir / "layer_000",
+        box_block_size=B,
+        use_o_direct=True,
+        unlink_on_close=False,
+    ) as c0:
+        c0.update(c_all[:T1], pe_all[:T1])
+        c0.save_session(sdir)
+
+    with TorchHorizonMLACache.load_session(
+        sdir, device="cpu", dtype=torch.bfloat16, use_o_direct=True
+    ) as resumed:
+        # Append delta blocks -> must open delta FDs via _open_layer_fd (preserving O_DIRECT when supported)
+        resumed.update(c_all[T1:], pe_all[T1:])
+        assert resumed._delta_blk_fd >= 0
+        if resumed._should_use_direct_io(sdir):
+            assert resumed._delta_blk_fd in resumed._dio_by_fd
+            assert resumed._dio_by_fd[resumed._delta_blk_fd].is_o_direct
+
+        # Exercise >256 KiB parallel _fd_pread on both base and combined reads
+        all_blks = np.arange(resumed.n_blocks, dtype=np.int32)
+        blks_par, n_bytes = resumed._read_blocks_disk(all_blks)
+        assert blks_par.shape[0] == resumed.n_blocks
+        assert n_bytes == resumed.n_blocks * resumed._disk_blk_bytes
+        raw_par = resumed._fd_pread(resumed._blk_fd, resumed._base_n_blocks * resumed._disk_blk_bytes, 0, parallel=True)
+        raw_seq = resumed._fd_pread(resumed._blk_fd, resumed._base_n_blocks * resumed._disk_blk_bytes, 0, parallel=False)
+        assert raw_par == raw_seq
+
+
+def test_cuda_pinned_eviction_and_stage2_gpu_reuse_parity(tmp_path: Path) -> None:
+    """On CUDA, batched pinned `_evict_to_cold`, Stage-2 GPU candidate reuse in `query_cold`,
+    and reusable pinned staging in `fetch_active_latents` must match CPU-scored reference bit-for-bit."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+
+    torch.manual_seed(9292)
+    dev = torch.device("cuda:0")
+    d_c, d_pe, H, B = 128, 32, 4, 16
+    sink, hot = 16, 64
+    T_pf = 2048
+    T_dec = 32
+    c_pf = torch.randn((T_pf, d_c), device=dev, dtype=torch.bfloat16)
+    pe_pf = torch.randn((T_pf, d_pe), device=dev, dtype=torch.bfloat16)
+    c_dec = torch.randn((T_dec, d_c), device=dev, dtype=torch.bfloat16)
+    pe_dec = torch.randn((T_dec, d_pe), device=dev, dtype=torch.bfloat16)
+    qa = torch.randn((H, 1, d_c), device=dev, dtype=torch.bfloat16)
+    qp = torch.randn((H, 1, d_pe), device=dev, dtype=torch.bfloat16)
+
+    with TorchHorizonMLACache(
+        d_c,
+        d_pe,
+        sink=sink,
+        hot_window=hot,
+        device="cuda",
+        dtype=torch.bfloat16,
+        disk_path=tmp_path / "cuda_reuse",
+        box_block_size=B,
+        box_top_blocks=16,
+        top_tokens=64,
+        k_per_query=8,
+        max_l4_tokens=256,
+        refresh_interval=2,
+        async_prefetch=True,
+        score_device="cuda",
+        unlink_on_close=True,
+    ) as cache:
+        cache.update(c_pf, pe_pf)
+        for i in range(T_dec):
+            cache.update(c_dec[i : i + 1], pe_dec[i : i + 1])
+        assert cache._cuda_d2h_cap >= 1
+
+        c_gpu, pe_gpu, pos_gpu = cache.query_cold(qa, qp, return_positions=True)
+        st_gpu = dict(cache.last_query_stats)
+        assert st_gpu["selected_h2d_bytes"] < st_gpu["selected_payload_bytes"], (
+            f"Expected Stage-2 GPU candidate reuse to cut selected H2D ({st_gpu})"
+        )
+
+        # Reference via score_device='cpu' (bypasses Stage-2 GPU candidate reuse)
+        cache.score_device = "cpu"
+        c_ref, pe_ref, pos_ref = cache.query_cold(qa, qp, return_positions=True)
+        assert torch.equal(pos_gpu, pos_ref)
+        assert torch.equal(c_gpu, c_ref)
+        assert torch.equal(pe_gpu, pe_ref)
+
+        # Verify reusable pinned staging across async prefetch refresh cycles
+        cache.score_device = "cuda"
+        for _ in range(6):
+            kc, kpe, pos = cache.fetch_active_latents(qa, qp, return_positions=True)
+            assert kc.device.type == "cuda"
+            assert int(kc.shape[0]) > 0
+        assert cache._cuda_h2d_cap > 0
