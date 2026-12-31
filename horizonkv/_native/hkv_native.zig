@@ -693,6 +693,11 @@ fn discoverTopology() CpuTopology {
     return topo;
 }
 
+const SavedAffinity = struct {
+    valid: bool = false,
+    mask: if (builtin.os.tag == .linux) std.os.linux.cpu_set_t else u8 = if (builtin.os.tag == .linux) @splat(0) else 0,
+};
+
 fn pinCurrentThread(cpu: usize) void {
     if (builtin.os.tag != .linux) return;
     const bits = @bitSizeOf(usize);
@@ -700,6 +705,26 @@ fn pinCurrentThread(cpu: usize) void {
     if (cpu >= set.len * bits) return;
     set[cpu / bits] = @as(usize, 1) << @intCast(cpu % bits);
     _ = std.os.linux.sched_setaffinity(0, &set) catch {};
+}
+
+fn pinCallerScoped(cpu: usize) SavedAffinity {
+    var saved: SavedAffinity = .{};
+    if (builtin.os.tag != .linux) return saved;
+    const bits = @bitSizeOf(usize);
+    if (cpu >= saved.mask.len * bits) return saved;
+    if (std.os.linux.errno(std.os.linux.sched_getaffinity(0, @sizeOf(std.os.linux.cpu_set_t), &saved.mask)) != .SUCCESS) return saved;
+    var set: std.os.linux.cpu_set_t = @splat(0);
+    set[cpu / bits] = @as(usize, 1) << @intCast(cpu % bits);
+    if (mem.eql(usize, &saved.mask, &set)) return saved;
+    std.os.linux.sched_setaffinity(0, &set) catch return saved;
+    saved.valid = true;
+    return saved;
+}
+
+fn restoreCallerScoped(saved: SavedAffinity) void {
+    if (builtin.os.tag != .linux) return;
+    if (!saved.valid) return;
+    std.os.linux.sched_setaffinity(0, &saved.mask) catch {};
 }
 
 inline fn prefetchRecord(ptr: [*]const u8, bytes: usize, comptime nta: bool) void {
@@ -1148,6 +1173,10 @@ const ScorePool = struct {
         self.cur_nt = nt;
         self.active_workers.store(active, .release);
         self.done_count.store(0, .release);
+
+        // Pin caller to primary physical core 0 during parallel dispatch so it never collides with workers.
+        const saved_aff = if (self.topo.total > 0) pinCallerScoped(self.topo.cpus[0]) else SavedAffinity{};
+        defer restoreCallerScoped(saved_aff);
 
         // SeqCst pair with worker parking (Dekker barrier): zero lost wakeups.
         _ = self.generation.fetchAdd(1, .seq_cst);
