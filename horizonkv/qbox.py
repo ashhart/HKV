@@ -80,8 +80,15 @@ except ImportError:  # pragma: no cover - torch is optional
 
 __all__ = [
     "PackedKeySBoxes",
+    "PackedVariableKeyChunks",
+    "BrowSAPackingPlan",
     "ClusteredBallBoxIndex",
     "pack_key_sboxes",
+    "pack_variable_key_chunks",
+    "browsa_score_chunks_numpy",
+    "browsa_worst_case_distance_matrix",
+    "browsa_pack_chunk_order",
+    "browsa_count_fetched_pages",
     "build_clustered_ball_box_index",
     "build_query_boxes",
     "qbox_ub_exact_corners",
@@ -1684,3 +1691,576 @@ def build_clustered_ball_box_index(
         bscale=bscale,
         box_max_l2=box_max_l2,
     )
+
+
+# ---------------------------------------------------------------------------
+# BrowSA Length-Calibrated Variable-Chunk Scoring & KV Page Packing
+# (arXiv:2612.47797, Eqs. 2-5, Sec. 3.1-3.2, Algorithm 1 & Appendix A.3-A.5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PackedVariableKeyChunks:
+    """BrowSA length-calibrated bounding boxes for variable-size key chunks.
+
+    For each chunk ``C_j = [start_j, end_j)`` of length ``L_j = end_j - start_j``,
+    stores the coordinate-wise midpoint ``b_j = (M_j + m_j) / 2`` and length-calibrated
+    half-width ``u_j = (ref_len / L_j)^alpha * (M_j - m_j) / 2`` in float32.
+    Setting ``alpha=0.0`` recovers the exact uncalibrated bounding-box envelope so
+    ``<q, b_j> + <|q|, u_j> == <q^+, M_j> + <q^-, m_j>`` identically.
+    """
+
+    spans: np.ndarray        # (M, 2) int32 half-open [start, end)
+    lengths: np.ndarray      # (M,) int32 L_j > 0
+    centers: np.ndarray      # (M, D) or (H_kv, M, D) float32 b_j
+    half_widths: np.ndarray  # (M, D) or (H_kv, M, D) float32 u_j
+    ref_len: float
+    alpha: float
+    n_keys: int
+    head_dim: int
+
+    @property
+    def n_chunks(self) -> int:
+        return int(self.spans.shape[0])
+
+    @property
+    def n_kv_heads(self) -> Optional[int]:
+        return int(self.centers.shape[0]) if self.centers.ndim == 3 else None
+
+
+@dataclass
+class BrowSAPackingPlan:
+    """Deterministic physical KV page packing plan from BrowSA average-linkage clustering."""
+
+    chunk_order: np.ndarray     # (M,) int32 permutation of chunk indices
+    token_perm: np.ndarray      # (N,) int32 physical_slot -> logical_token_idx
+    inv_token_perm: np.ndarray  # (N,) int32 logical_token_idx -> physical_slot
+    page_size: int
+    n_pages: int
+
+
+def _validate_int_scalar(name: str, value: Any, *, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}")
+    out = int(value)
+    if out < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {out}")
+    return out
+
+
+def _validate_float_scalar(
+    name: str, value: Any, *, minimum: float, strictly_greater: bool = False
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a finite real number, got {value!r}")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if strictly_greater:
+        if out <= minimum:
+            raise ValueError(f"{name} must be > {minimum}, got {out}")
+    else:
+        if out < minimum:
+            raise ValueError(f"{name} must be >= {minimum}, got {out}")
+    return out
+
+
+def pack_variable_key_chunks(
+    keys: np.ndarray,
+    chunk_spans: Any,
+    *,
+    ref_len: float = 32.0,
+    alpha: float = 0.25,
+) -> PackedVariableKeyChunks:
+    """Pack variable-length key spans into BrowSA length-calibrated chunk boxes.
+
+    Parameters
+    ----------
+    keys:
+        Key tensor of shape ``(N, D)`` (single head) or ``(H_kv, N, D)`` (multi-head).
+    chunk_spans:
+        Sequence or ``(M, 2)`` integer array of sorted, non-overlapping, non-empty
+        half-open intervals ``[start, end)`` within ``[0, N]``.
+    ref_len:
+        Reference chunk length ``A > 0`` (BrowSA Eq. 4 default: ``32.0``).
+    alpha:
+        Calibration exponent ``alpha >= 0`` (BrowSA Eq. 4 default: ``0.25``;
+        ``0.0`` gives exact uncalibrated bounding boxes).
+    """
+    ref_f = _validate_float_scalar("ref_len", ref_len, minimum=0.0, strictly_greater=True)
+    alpha_f = _validate_float_scalar("alpha", alpha, minimum=0.0, strictly_greater=False)
+
+    k_raw = np.asarray(keys)
+    if k_raw.ndim not in (2, 3):
+        raise ValueError(f"pack_variable_key_chunks expects 2D (N, D) or 3D (H, N, D) keys, got {k_raw.shape}")
+    if not np.all(np.isfinite(k_raw)):
+        raise ValueError("pack_variable_key_chunks received non-finite key values")
+
+    if k_raw.ndim == 2:
+        n_keys, head_dim = int(k_raw.shape[0]), int(k_raw.shape[1])
+        has_head_axis = False
+    else:
+        n_kv_heads, n_keys, head_dim = int(k_raw.shape[0]), int(k_raw.shape[1]), int(k_raw.shape[2])
+        if n_kv_heads <= 0:
+            raise ValueError(f"pack_variable_key_chunks requires H_kv > 0, got {n_kv_heads}")
+        has_head_axis = True
+
+    spans_raw = np.asarray(chunk_spans)
+    if spans_raw.size == 0:
+        if spans_raw.ndim == 1 or (spans_raw.ndim == 2 and spans_raw.shape == (0, 2)):
+            spans_i64 = np.empty((0, 2), dtype=np.int64)
+        else:
+            raise ValueError(f"chunk_spans must have shape (M, 2), got {spans_raw.shape}")
+    else:
+        if spans_raw.ndim != 2 or spans_raw.shape[1] != 2:
+            raise ValueError(f"chunk_spans must have shape (M, 2), got {spans_raw.shape}")
+        if np.issubdtype(spans_raw.dtype, np.bool_) or not np.issubdtype(spans_raw.dtype, np.integer):
+            raise ValueError(f"chunk_spans must have integer dtype, got {spans_raw.dtype}")
+        spans_i64 = np.ascontiguousarray(spans_raw, dtype=np.int64)
+
+    n_chunks = int(spans_i64.shape[0])
+    if n_chunks > 0:
+        starts = spans_i64[:, 0]
+        ends = spans_i64[:, 1]
+        if np.any(starts < 0) or np.any(ends > n_keys) or np.any(starts >= ends):
+            raise ValueError(
+                f"chunk_spans must satisfy 0 <= start < end <= {n_keys} for every chunk"
+            )
+        if n_chunks > 1 and np.any(ends[:-1] > starts[1:]):
+            raise ValueError("chunk_spans must be sorted and non-overlapping (end[i] <= start[i+1])")
+        lengths_i32 = (ends - starts).astype(np.int32)
+    else:
+        lengths_i32 = np.empty((0,), dtype=np.int32)
+
+    spans_i32 = spans_i64.astype(np.int32)
+    if n_chunks == 0:
+        out_shape = (int(k_raw.shape[0]), 0, head_dim) if has_head_axis else (0, head_dim)
+        return PackedVariableKeyChunks(
+            spans=spans_i32,
+            lengths=lengths_i32,
+            centers=np.empty(out_shape, dtype=np.float32),
+            half_widths=np.empty(out_shape, dtype=np.float32),
+            ref_len=ref_f,
+            alpha=alpha_f,
+            n_keys=n_keys,
+            head_dim=head_dim,
+        )
+
+    k64 = np.asarray(k_raw, dtype=np.float64)
+    if has_head_axis:
+        n_kv_heads = int(k64.shape[0])
+        centers_f64 = np.empty((n_kv_heads, n_chunks, head_dim), dtype=np.float64)
+        half_f64 = np.empty((n_kv_heads, n_chunks, head_dim), dtype=np.float64)
+        for j in range(n_chunks):
+            s0, s1 = int(spans_i64[j, 0]), int(spans_i64[j, 1])
+            seg = k64[:, s0:s1, :]
+            k_min = seg.min(axis=1)
+            k_max = seg.max(axis=1)
+            cal = (ref_f / float(s1 - s0)) ** alpha_f
+            centers_f64[:, j, :] = 0.5 * (k_max + k_min)
+            half_f64[:, j, :] = 0.5 * (k_max - k_min) * cal
+    else:
+        centers_f64 = np.empty((n_chunks, head_dim), dtype=np.float64)
+        half_f64 = np.empty((n_chunks, head_dim), dtype=np.float64)
+        for j in range(n_chunks):
+            s0, s1 = int(spans_i64[j, 0]), int(spans_i64[j, 1])
+            seg = k64[s0:s1, :]
+            k_min = seg.min(axis=0)
+            k_max = seg.max(axis=0)
+            cal = (ref_f / float(s1 - s0)) ** alpha_f
+            centers_f64[j, :] = 0.5 * (k_max + k_min)
+            half_f64[j, :] = 0.5 * (k_max - k_min) * cal
+
+    centers_f32 = np.ascontiguousarray(centers_f64, dtype=np.float32)
+    half_f32 = np.ascontiguousarray(half_f64, dtype=np.float32)
+    if not (np.all(np.isfinite(centers_f32)) and np.all(np.isfinite(half_f32))):
+        raise ValueError("pack_variable_key_chunks overflowed float32 while calibrating chunk boxes")
+
+    return PackedVariableKeyChunks(
+        spans=spans_i32,
+        lengths=lengths_i32,
+        centers=centers_f32,
+        half_widths=half_f32,
+        ref_len=ref_f,
+        alpha=alpha_f,
+        n_keys=n_keys,
+        head_dim=head_dim,
+    )
+
+
+def browsa_score_chunks_numpy(
+    queries: np.ndarray,
+    chunks: PackedVariableKeyChunks,
+    *,
+    scale: float = 1.0,
+    pool_gqa: bool = True,
+) -> np.ndarray:
+    """Compute BrowSA length-calibrated chunk relevance scores (Eqs. 3-4).
+
+    Computes ``S(q, C_j) = scale * (<q, b_j> + <|q|, u_j>)`` with optional GQA
+    mean-query pooling (``q_bar_h = mean_{a in G_h} q_a``, Eq. 3).
+
+    Shape contract:
+    - 2D ``chunks`` ``(M, D)``:
+      - ``queries`` ``(D,)`` -> ``(M,)``
+      - ``queries`` ``(S, D)`` -> ``(S, M)``
+    - 3D ``chunks`` ``(H_kv, M, D)``:
+      - ``queries`` ``(H_q, D)`` with ``H_q % H_kv == 0`` ->
+        ``(H_kv, M)`` if ``pool_gqa=True`` else ``(H_q, M)``
+      - ``queries`` ``(H_q, S, D)`` with ``H_q % H_kv == 0`` ->
+        ``(H_kv, S, M)`` if ``pool_gqa=True`` else ``(H_q, S, M)``
+    """
+    scale_f = _validate_float_scalar("scale", scale, minimum=0.0, strictly_greater=False)
+    q_raw = np.asarray(queries)
+    if not np.all(np.isfinite(q_raw)):
+        raise ValueError("browsa_score_chunks_numpy received non-finite query values")
+    if q_raw.ndim == 0 or int(q_raw.shape[-1]) != chunks.head_dim:
+        raise ValueError(
+            f"queries last dimension must match chunks.head_dim ({chunks.head_dim}), got {q_raw.shape}"
+        )
+
+    m = chunks.n_chunks
+    if chunks.centers.ndim == 2:
+        if q_raw.ndim not in (1, 2):
+            raise ValueError(
+                f"2D PackedVariableKeyChunks expects 1D (D,) or 2D (S, D) queries, got {q_raw.shape}"
+            )
+        if m == 0:
+            return np.empty((0,) if q_raw.ndim == 1 else (int(q_raw.shape[0]), 0), dtype=np.float32)
+        b64 = chunks.centers.astype(np.float64, copy=False)
+        u64 = chunks.half_widths.astype(np.float64, copy=False)
+        q64 = np.asarray(q_raw, dtype=np.float64)
+        scores = (q64 @ b64.T + np.abs(q64) @ u64.T) * scale_f
+        return np.ascontiguousarray(scores, dtype=np.float32)
+
+    # 3D chunks: (H_kv, M, D)
+    h_kv = int(chunks.centers.shape[0])
+    if q_raw.ndim not in (2, 3):
+        raise ValueError(
+            f"3D PackedVariableKeyChunks expects 2D (H_q, D) or 3D (H_q, S, D) queries, got {q_raw.shape}"
+        )
+    h_q = int(q_raw.shape[0])
+    if h_q <= 0 or h_kv <= 0 or (h_q % h_kv) != 0:
+        raise ValueError(f"n_q_heads ({h_q}) must be a positive multiple of n_kv_heads ({h_kv})")
+    gqa_group = h_q // h_kv
+
+    squeeze_seq = q_raw.ndim == 2
+    q64 = np.asarray(q_raw, dtype=np.float64)
+    if squeeze_seq:
+        q64 = q64[:, None, :]  # (H_q, 1, D)
+    seq_len = int(q64.shape[1])
+
+    if m == 0:
+        h_out = h_kv if pool_gqa else h_q
+        out_shape = (h_out, 0) if squeeze_seq else (h_out, seq_len, 0)
+        return np.empty(out_shape, dtype=np.float32)
+
+    b64 = chunks.centers.astype(np.float64, copy=False)      # (H_kv, M, D)
+    u64 = chunks.half_widths.astype(np.float64, copy=False)  # (H_kv, M, D)
+
+    if pool_gqa:
+        # BrowSA Eq. 3: mean-pool queries within each GQA group before scoring
+        q_eff = q64.reshape(h_kv, gqa_group, seq_len, chunks.head_dim).mean(axis=1)  # (H_kv, S, D)
+        scores = (
+            np.einsum("hsd,hmd->hsm", q_eff, b64)
+            + np.einsum("hsd,hmd->hsm", np.abs(q_eff), u64)
+        ) * scale_f
+    else:
+        q_grp = q64.reshape(h_kv, gqa_group, seq_len, chunks.head_dim)
+        scores = (
+            np.einsum("hgsd,hmd->hgsm", q_grp, b64)
+            + np.einsum("hgsd,hmd->hgsm", np.abs(q_grp), u64)
+        ) * scale_f
+        scores = scores.reshape(h_q, seq_len, m)
+
+    if squeeze_seq:
+        scores = scores[:, 0, :]
+    return np.ascontiguousarray(scores, dtype=np.float32)
+
+
+def browsa_worst_case_distance_matrix(
+    centers: np.ndarray,
+    half_widths: np.ndarray,
+) -> np.ndarray:
+    """Compute exact BrowSA worst-case score distance matrix (Eq. 5).
+
+    For each pair of chunks ``(a, b)`` with midpoints ``b_a, b_b`` and nonnegative
+    half-widths ``u_a, u_b``, returns:
+
+        D_worst(C_a, C_b) = max_{||q||_2 = 1} |S(q, C_a) - S(q, C_b)|
+                          = max( ||max(0, |b_a - b_b| + (u_a - u_b))||_2,
+                                 ||max(0, |b_a - b_b| - (u_a - u_b))||_2 ).
+
+    Supports 2D ``(M, D)`` -> ``(M, M)`` or 3D ``(H, M, D)`` -> ``(H, M, M)`` in
+    memory-bounded row tiles so large chunk counts do not materialize ``(H, M, M, D)``.
+    """
+    b = np.asarray(centers)
+    u = np.asarray(half_widths)
+    if b.shape != u.shape:
+        raise ValueError(f"centers shape {b.shape} must match half_widths shape {u.shape}")
+    if b.ndim not in (2, 3):
+        raise ValueError(f"centers and half_widths must be 2D (M, D) or 3D (H, M, D), got {b.shape}")
+    if not (np.all(np.isfinite(b)) and np.all(np.isfinite(u))):
+        raise ValueError("browsa_worst_case_distance_matrix received non-finite inputs")
+    if u.size > 0 and float(np.min(u)) < 0.0:
+        raise ValueError("half_widths must be nonnegative")
+
+    squeeze_head = b.ndim == 2
+    b64 = np.asarray(b, dtype=np.float64)
+    u64 = np.asarray(u, dtype=np.float64)
+    if squeeze_head:
+        b64 = b64[None, :, :]
+        u64 = u64[None, :, :]
+
+    h_cnt, m, d = b64.shape
+    out = np.zeros((h_cnt, m, m), dtype=np.float64)
+    if m <= 1 or d == 0:
+        res = out[0] if squeeze_head else out
+        return np.ascontiguousarray(res, dtype=np.float32)
+
+    # Tile over rows to cap scratch memory at ~16 MiB per head regardless of M.
+    tile = max(1, min(m, max(1, 2_000_000 // max(1, m * d))))
+    for h in range(h_cnt):
+        bh = b64[h]
+        uh = u64[h]
+        dh = out[h]
+        for i0 in range(0, m, tile):
+            i1 = min(m, i0 + tile)
+            abs_x = np.abs(bh[i0:i1, None, :] - bh[None, :, :])  # (T, M, D)
+            y = uh[i0:i1, None, :] - uh[None, :, :]              # (T, M, D)
+            pos = np.maximum(0.0, abs_x + y)
+            neg = np.maximum(0.0, abs_x - y)
+            n_pos = np.sqrt(np.einsum("tmd,tmd->tm", pos, pos))
+            n_neg = np.sqrt(np.einsum("tmd,tmd->tm", neg, neg))
+            dh[i0:i1, :] = np.maximum(n_pos, n_neg)
+        np.fill_diagonal(dh, 0.0)
+        dh[:] = 0.5 * (dh + dh.T)
+        np.fill_diagonal(dh, 0.0)
+
+    res = out[0] if squeeze_head else out
+    return np.ascontiguousarray(res, dtype=np.float32)
+
+
+def _average_linkage_linear_order(dist_matrix: np.ndarray) -> list[int]:
+    """Deterministic average-linkage agglomerative ordering (BrowSA Sec. 3.2 & Appendix A.4).
+
+    At each step merges the active cluster pair ``(a, b)`` with minimum average cross-cluster
+    distance (breaking ties by smallest ``(min_idx(a), min_idx(b))``), updates distances to
+    remaining clusters via cluster-size weighted average, and orders the merged children with
+    the smaller original chunk index first.
+    """
+    k = int(dist_matrix.shape[0])
+    if k <= 2:
+        return list(range(k))
+
+    d = np.array(dist_matrix, dtype=np.float64, copy=True)
+    # Keep strictly upper-triangular active distances; diagonal and lower triangle are +inf.
+    tril_r, tril_c = np.tril_indices(k)
+    d[tril_r, tril_c] = np.inf
+
+    members: list[list[int]] = [[i] for i in range(k)]
+    sizes = np.ones((k,), dtype=np.int64)
+    active = np.ones((k,), dtype=np.bool_)
+
+    # Per-row cached minimum over columns c > r for O(K^2) total clustering time.
+    row_min_col = np.argmin(d, axis=1)
+    row_min_val = d[np.arange(k), row_min_col]
+    row_min_val[k - 1] = np.inf
+
+    for _ in range(k - 1):
+        a = int(np.argmin(row_min_val))
+        b = int(row_min_col[a])
+        # Always invariant: a < b and min_idx(a) < min_idx(b).
+        members[a].extend(members[b])
+
+        sa = float(sizes[a])
+        sb = float(sizes[b])
+        s_ab = sa + sb
+
+        # Retrieve d(a, c) and d(b, c) for every active c != a, b using upper-triangle layout.
+        # For r < a: d_ac = d[r, a], d_bc = d[r, b]
+        if a > 0:
+            active_pre = active[:a]
+            if np.any(active_pre):
+                idx_pre = np.flatnonzero(active_pre)
+                new_pre = (sa * d[idx_pre, a] + sb * d[idx_pre, b]) / s_ab
+                d[idx_pre, a] = new_pre
+
+        # For a < c < b: d_ac = d[a, c], d_bc = d[c, b]
+        if b > a + 1:
+            active_mid = active[a + 1 : b]
+            if np.any(active_mid):
+                idx_mid = np.flatnonzero(active_mid) + (a + 1)
+                new_mid = (sa * d[a, idx_mid] + sb * d[idx_mid, b]) / s_ab
+                d[a, idx_mid] = new_mid
+
+        # For c > b: d_ac = d[a, c], d_bc = d[b, c]
+        if b + 1 < k:
+            active_post = active[b + 1 :]
+            if np.any(active_post):
+                idx_post = np.flatnonzero(active_post) + (b + 1)
+                new_post = (sa * d[a, idx_post] + sb * d[b, idx_post]) / s_ab
+                d[a, idx_post] = new_post
+
+        # Deactivate cluster b
+        active[b] = False
+        sizes[a] += sizes[b]
+        sizes[b] = 0
+        d[:b, b] = np.inf
+        d[b, b + 1 :] = np.inf
+        row_min_val[b] = np.inf
+
+        # Refresh cached row minimums for row a and any earlier active row affected by a or b.
+        col_a = int(np.argmin(d[a]))
+        row_min_col[a] = col_a
+        row_min_val[a] = d[a, col_a]
+
+        if a > 0:
+            idx_pre = np.flatnonzero(active[:a])
+            if idx_pre.size > 0:
+                new_vals = d[idx_pre, a]
+                # Rows whose previous argmin was a or b must rescan; rows where new d[r, a] improves
+                # (or ties with smaller col index) can update in O(1).
+                need_rescan = (row_min_col[idx_pre] == a) | (row_min_col[idx_pre] == b)
+                better = (~need_rescan) & (
+                    (new_vals < row_min_val[idx_pre])
+                    | ((new_vals == row_min_val[idx_pre]) & (a < row_min_col[idx_pre]))
+                )
+                if np.any(better):
+                    upd_r = idx_pre[better]
+                    row_min_val[upd_r] = new_vals[better]
+                    row_min_col[upd_r] = a
+                for r in idx_pre[need_rescan]:
+                    c_best = int(np.argmin(d[r]))
+                    row_min_col[r] = c_best
+                    row_min_val[r] = d[r, c_best]
+
+        if b > a + 1:
+            idx_mid = np.flatnonzero(active[a + 1 : b]) + (a + 1)
+            if idx_mid.size > 0:
+                need_rescan_mid = row_min_col[idx_mid] == b
+                for r in idx_mid[need_rescan_mid]:
+                    c_best = int(np.argmin(d[r]))
+                    row_min_col[r] = c_best
+                    row_min_val[r] = d[r, c_best]
+
+    roots = np.flatnonzero(active)
+    assert roots.size == 1
+    return members[int(roots[0])]
+
+
+def browsa_pack_chunk_order(
+    chunks: PackedVariableKeyChunks,
+    *,
+    page_size: int = 64,
+    protect_prefix_chunks: int = 1,
+    protect_suffix_chunks: int = 1,
+    head_reduce: Literal["mean", "max"] = "mean",
+) -> BrowSAPackingPlan:
+    """Compute BrowSA KV page packing order via average-linkage clustering on worst-case distances.
+
+    Reorders non-protected chunks so chunks with similar worst-case query scores are
+    co-located into the same physical ``page_size``-token KV pages, reducing sparse
+    page fetch fragmentation without altering token values or within-chunk order.
+    Requires ``chunks.spans`` to form a contiguous partition of ``[0, chunks.n_keys)``.
+    """
+    ps = _validate_int_scalar("page_size", page_size, minimum=1)
+    p_pre = _validate_int_scalar("protect_prefix_chunks", protect_prefix_chunks, minimum=0)
+    p_suf = _validate_int_scalar("protect_suffix_chunks", protect_suffix_chunks, minimum=0)
+    if head_reduce not in ("mean", "max"):
+        raise ValueError(f"head_reduce must be 'mean' or 'max', got {head_reduce!r}")
+
+    m = chunks.n_chunks
+    n_keys = int(chunks.n_keys)
+    if n_keys == 0:
+        if m != 0:
+            raise ValueError("chunks with n_keys == 0 must have 0 spans")
+        return BrowSAPackingPlan(
+            chunk_order=np.empty((0,), dtype=np.int32),
+            token_perm=np.empty((0,), dtype=np.int32),
+            inv_token_perm=np.empty((0,), dtype=np.int32),
+            page_size=ps,
+            n_pages=0,
+        )
+
+    if (
+        m == 0
+        or int(chunks.spans[0, 0]) != 0
+        or int(chunks.spans[-1, 1]) != n_keys
+        or (m > 1 and not np.all(chunks.spans[:-1, 1] == chunks.spans[1:, 0]))
+    ):
+        raise ValueError(
+            "browsa_pack_chunk_order requires chunks.spans to form a contiguous partition of [0, n_keys)"
+        )
+
+    p_lo = min(m, p_pre)
+    p_hi = max(p_lo, m - p_suf)
+    k_mov = p_hi - p_lo
+
+    if k_mov <= 2:
+        mov_order = list(range(p_lo, p_hi))
+    else:
+        sub_b = chunks.centers[..., p_lo:p_hi, :]
+        sub_u = chunks.half_widths[..., p_lo:p_hi, :]
+        dist = browsa_worst_case_distance_matrix(sub_b, sub_u)
+        if dist.ndim == 3:
+            dist_2d = dist.mean(axis=0, dtype=np.float64) if head_reduce == "mean" else dist.max(axis=0).astype(np.float64)
+        else:
+            dist_2d = dist.astype(np.float64, copy=False)
+        local_order = _average_linkage_linear_order(dist_2d)
+        mov_order = [p_lo + idx for idx in local_order]
+
+    order_list = list(range(0, p_lo)) + mov_order + list(range(p_hi, m))
+    chunk_order = np.asarray(order_list, dtype=np.int32)
+
+    token_perm = np.empty((n_keys,), dtype=np.int32)
+    pos = 0
+    for cid in order_list:
+        s0 = int(chunks.spans[cid, 0])
+        s1 = int(chunks.spans[cid, 1])
+        seg_len = s1 - s0
+        token_perm[pos : pos + seg_len] = np.arange(s0, s1, dtype=np.int32)
+        pos += seg_len
+    assert pos == n_keys
+
+    inv_token_perm = np.empty((n_keys,), dtype=np.int32)
+    inv_token_perm[token_perm] = np.arange(n_keys, dtype=np.int32)
+    n_pages = (n_keys + ps - 1) // ps
+
+    return BrowSAPackingPlan(
+        chunk_order=chunk_order,
+        token_perm=token_perm,
+        inv_token_perm=inv_token_perm,
+        page_size=ps,
+        n_pages=n_pages,
+    )
+
+
+def browsa_count_fetched_pages(
+    token_mask: np.ndarray,
+    inv_token_perm: Optional[np.ndarray] = None,
+    *,
+    page_size: int = 64,
+) -> int:
+    """Count distinct physical KV pages touched by a boolean selected-token mask."""
+    ps = _validate_int_scalar("page_size", page_size, minimum=1)
+    mask = np.asarray(token_mask)
+    if mask.ndim != 1 or mask.dtype != np.bool_:
+        raise ValueError(f"token_mask must be a 1D boolean array, got shape={mask.shape}, dtype={mask.dtype}")
+    sel = np.flatnonzero(mask)
+    if sel.size == 0:
+        return 0
+    if inv_token_perm is None:
+        slots = sel
+    else:
+        inv = np.asarray(inv_token_perm)
+        if inv.ndim != 1 or inv.shape[0] != mask.shape[0]:
+            raise ValueError(
+                f"inv_token_perm must have shape ({mask.shape[0]},), got {inv.shape}"
+            )
+        if np.issubdtype(inv.dtype, np.bool_) or not np.issubdtype(inv.dtype, np.integer):
+            raise ValueError(f"inv_token_perm must have integer dtype, got {inv.dtype}")
+        slots = inv[sel]
+        if np.any(slots < 0) or np.any(slots >= mask.shape[0]):
+            raise ValueError("inv_token_perm contains out-of-range physical slot indices")
+    return int(np.unique(slots // ps).size)

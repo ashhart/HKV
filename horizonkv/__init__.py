@@ -54,8 +54,15 @@ from horizonkv.native import (
     native_wht_available,
 )
 from horizonkv.qbox import (
+    BrowSAPackingPlan,
     ClusteredBallBoxIndex,
+    PackedVariableKeyChunks,
+    browsa_count_fetched_pages,
+    browsa_pack_chunk_order,
+    browsa_score_chunks_numpy,
+    browsa_worst_case_distance_matrix,
     build_clustered_ball_box_index,
+    pack_variable_key_chunks,
     select_candidate_mla_sboxes_chunk,
 )
 from horizonkv.qwen4_handoff import (
@@ -167,6 +174,13 @@ __all__: list[str] = [
     "ClusteredBallBoxIndex",
     "build_clustered_ball_box_index",
     "select_candidate_mla_sboxes_chunk",
+    "PackedVariableKeyChunks",
+    "BrowSAPackingPlan",
+    "pack_variable_key_chunks",
+    "browsa_score_chunks_numpy",
+    "browsa_worst_case_distance_matrix",
+    "browsa_pack_chunk_order",
+    "browsa_count_fetched_pages",
     "LUT12Codec",
     "ZipBackEntry",
     "ZipBackStats",
