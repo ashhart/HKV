@@ -468,7 +468,7 @@ fn preadWorker(job: *PreadJob) void {
     while (done < job.len) {
         const n = pread(job.fd, job.dst + done, job.len - done, job.off + @as(i64, @intCast(done)));
         if (n < 0) {
-            if (std.c._errno().* == @intFromEnum(std.posix.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.posix.E.INTR)) continue;
             job.status = -5; // EIO
             return;
         }
@@ -539,11 +539,176 @@ pub export fn hkv_pread_parallel(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Zero-Unpack Portable @Vector SIMD Higham-Certified Box Scoring
+// 3. Zero-Unpack Adaptive-Width @Vector SIMD Higham-Certified Box Scoring
+//    with L3-Aware Prefetching & Persistent Physical-Core Worker Pool
 // ---------------------------------------------------------------------------
 
-const Vec4f = @Vector(4, f32);
-const Vec4i = @Vector(4, i32);
+const VecLen: usize = if (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f))
+    16
+else if (builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2))
+    8
+else
+    4;
+
+const VecF = @Vector(VecLen, f32);
+const VecI = @Vector(VecLen, i32);
+const VecU = @Vector(VecLen, u32);
+const VecI8 = @Vector(VecLen, i8);
+
+const Q_TILE: usize = 4;
+
+fn parseSysfsSize(buf: []const u8) usize {
+    var val: usize = 0;
+    var i: usize = 0;
+    while (i < buf.len and buf[i] >= '0' and buf[i] <= '9') : (i += 1) {
+        val = val *| 10 +| (buf[i] - '0');
+    }
+    if (val == 0) return 0;
+    if (i < buf.len) {
+        switch (buf[i]) {
+            'K', 'k' => return val *| 1024,
+            'M', 'm' => return val *| (1024 * 1024),
+            'G', 'g' => return val *| (1024 * 1024 * 1024),
+            else => {},
+        }
+    }
+    return val;
+}
+
+fn readSysfsFile(path_z: [*:0]const u8, out: []u8) ?[]const u8 {
+    if (builtin.os.tag != .linux) return null;
+    const f = std.c.fopen(path_z, "r") orelse return null;
+    defer _ = std.c.fclose(f);
+    const n = std.c.fread(out.ptr, 1, out.len, f);
+    if (n == 0) return null;
+    return out[0..n];
+}
+
+fn formatZ(buf: []u8, comptime fmt: []const u8, args: anytype) ?[*:0]const u8 {
+    if (buf.len < 2) return null;
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], fmt, args) catch return null;
+    buf[s.len] = 0;
+    return @ptrCast(buf.ptr);
+}
+
+fn detectL3CacheBytes() usize {
+    if (builtin.os.tag != .linux) return 0;
+    var buf: [64]u8 = undefined;
+    var path_buf: [96]u8 = undefined;
+    var idx: usize = 0;
+    while (idx < 6) : (idx += 1) {
+        const lv_path = formatZ(&path_buf, "/sys/devices/system/cpu/cpu0/cache/index{d}/level", .{idx}) orelse continue;
+        const lv = readSysfsFile(lv_path, &buf) orelse continue;
+        if (lv.len == 0 or lv[0] != '3') continue;
+        const sz_path = formatZ(&path_buf, "/sys/devices/system/cpu/cpu0/cache/index{d}/size", .{idx}) orelse continue;
+        const sz = readSysfsFile(sz_path, &buf) orelse continue;
+        const bytes = parseSysfsSize(sz);
+        if (bytes > 0) return bytes;
+    }
+    return 0;
+}
+
+fn parseFirstUint(s: []const u8) ?usize {
+    var i: usize = 0;
+    while (i < s.len and (s[i] < '0' or s[i] > '9')) : (i += 1) {}
+    if (i >= s.len) return null;
+    var v: usize = 0;
+    while (i < s.len and s[i] >= '0' and s[i] <= '9') : (i += 1) {
+        v = v *| 10 +| (s[i] - '0');
+    }
+    return v;
+}
+
+const CpuTopology = struct {
+    cpus: [MAX_SCORE_THREADS]usize = @splat(0),
+    total: usize = 0,
+    physical: usize = 0,
+    l3_bytes: usize = 0,
+};
+
+fn discoverTopology() CpuTopology {
+    var topo = CpuTopology{ .l3_bytes = detectL3CacheBytes() };
+    if (builtin.os.tag != .linux) {
+        const n = Thread.getCpuCount() catch 1;
+        topo.physical = @max(1, @min(n, MAX_SCORE_THREADS));
+        topo.total = topo.physical;
+        return topo;
+    }
+
+    var mask: std.os.linux.cpu_set_t = @splat(0);
+    const rc = std.os.linux.sched_getaffinity(0, @sizeOf(std.os.linux.cpu_set_t), &mask);
+    if (std.os.linux.errno(rc) != .SUCCESS) {
+        const n = Thread.getCpuCount() catch 1;
+        topo.physical = @max(1, @min(n, MAX_SCORE_THREADS));
+        topo.total = topo.physical;
+        return topo;
+    }
+
+    const bits = @bitSizeOf(usize);
+    var secondary: [MAX_SCORE_THREADS]usize = @splat(0);
+    var sec_n: usize = 0;
+    var path_buf: [96]u8 = undefined;
+    var content_buf: [64]u8 = undefined;
+
+    for (mask, 0..) |word_init, wi| {
+        var w = word_init;
+        while (w != 0) {
+            const bit = @ctz(w);
+            const cpu = wi * bits + bit;
+            w &= w - 1;
+
+            var is_primary = true;
+            if (formatZ(&path_buf, "/sys/devices/system/cpu/cpu{d}/topology/thread_siblings_list", .{cpu})) |sib_path| {
+                if (readSysfsFile(sib_path, &content_buf)) |txt| {
+                    if (parseFirstUint(txt)) |first_sib| {
+                        is_primary = (first_sib == cpu);
+                    }
+                }
+            }
+
+            if (is_primary) {
+                if (topo.physical < MAX_SCORE_THREADS) {
+                    topo.cpus[topo.physical] = cpu;
+                    topo.physical += 1;
+                }
+            } else {
+                if (sec_n < MAX_SCORE_THREADS) {
+                    secondary[sec_n] = cpu;
+                    sec_n += 1;
+                }
+            }
+        }
+    }
+
+    topo.total = topo.physical;
+    var s: usize = 0;
+    while (s < sec_n and topo.total < MAX_SCORE_THREADS) : (s += 1) {
+        topo.cpus[topo.total] = secondary[s];
+        topo.total += 1;
+    }
+    if (topo.physical == 0) {
+        topo.physical = 1;
+        topo.total = 1;
+    }
+    return topo;
+}
+
+fn pinCurrentThread(cpu: usize) void {
+    if (builtin.os.tag != .linux) return;
+    const bits = @bitSizeOf(usize);
+    var set: std.os.linux.cpu_set_t = @splat(0);
+    if (cpu >= set.len * bits) return;
+    set[cpu / bits] = @as(usize, 1) << @intCast(cpu % bits);
+    _ = std.os.linux.sched_setaffinity(0, &set) catch {};
+}
+
+inline fn prefetchRecord(ptr: [*]const u8, bytes: usize, comptime nta: bool) void {
+    const loc: u2 = if (nta) 0 else 3;
+    var off: usize = 0;
+    while (off < bytes) : (off += 64) {
+        @prefetch(ptr + off, .{ .rw = .read, .locality = loc, .cache = .data });
+    }
+}
 
 inline fn readF16AsF32(ptr: [*]const u8) f32 {
     const bits = mem.readInt(u16, ptr[0..2], .little);
@@ -559,21 +724,22 @@ inline fn dotI8PairSimd(
     bmax: [*]const i8,
     dim: usize,
 ) struct { ub: f32, mid: f32 } {
-    var v_ub: Vec4f = @splat(0.0);
-    var v_mid: Vec4f = @splat(0.0);
-    const v_half: Vec4f = @splat(0.5);
+    var v_ub: VecF = @splat(0.0);
+    var v_mid: VecF = @splat(0.0);
+    const v_half: VecF = @splat(0.5);
     var d: usize = 0;
-    while (d + 4 <= dim) : (d += 4) {
-        const mn4: @Vector(4, i8) = bmin[d..][0..4].*;
-        const mx4: @Vector(4, i8) = bmax[d..][0..4].*;
-        const mn_f: Vec4f = @floatFromInt(@as(Vec4i, mn4));
-        const mx_f: Vec4f = @floatFromInt(@as(Vec4i, mx4));
-        const qp_v: Vec4f = qp[d..][0..4].*;
-        const qn_v: Vec4f = qn[d..][0..4].*;
-        const qf_v: Vec4f = qf[d..][0..4].*;
-        v_ub = @mulAdd(Vec4f, qp_v, mx_f, v_ub);
-        v_ub = @mulAdd(Vec4f, qn_v, mn_f, v_ub);
-        v_mid = @mulAdd(Vec4f, qf_v, (mn_f + mx_f) * v_half, v_mid);
+    while (d + VecLen <= dim) : (d += VecLen) {
+        const mnv: VecI8 = bmin[d..][0..VecLen].*;
+        const mxv: VecI8 = bmax[d..][0..VecLen].*;
+        const mn_f: VecF = @floatFromInt(@as(VecI, mnv));
+        const mx_f: VecF = @floatFromInt(@as(VecI, mxv));
+        const mid_f: VecF = (mn_f + mx_f) * v_half;
+        const qp_v: VecF = qp[d..][0..VecLen].*;
+        const qn_v: VecF = qn[d..][0..VecLen].*;
+        const qf_v: VecF = qf[d..][0..VecLen].*;
+        v_ub = @mulAdd(VecF, qp_v, mx_f, v_ub);
+        v_ub = @mulAdd(VecF, qn_v, mn_f, v_ub);
+        v_mid = @mulAdd(VecF, qf_v, mid_f, v_mid);
     }
     var ub_s: f32 = @reduce(.Add, v_ub);
     var mid_s: f32 = @reduce(.Add, v_mid);
@@ -586,16 +752,83 @@ inline fn dotI8PairSimd(
     return .{ .ub = ub_s, .mid = mid_s };
 }
 
-inline fn boxMaxL2F64(bmin: [*]const i8, bmax: [*]const i8, dim: usize) f64 {
-    var s2: f64 = 0.0;
+/// Process Q_TILE (4) query heads per box load: unpacks bmin/bmax i8->f32 and
+/// computes mid = 0.5*(bmin+bmax) ONCE across 4 query heads instead of 4x.
+inline fn dotI8PairSimdTile4(
+    qp_base: [*]const f32,
+    qn_base: [*]const f32,
+    qf_base: [*]const f32,
+    q_stride: usize,
+    bmin: [*]const i8,
+    bmax: [*]const i8,
+    dim: usize,
+) struct { ub: [Q_TILE]f32, mid: [Q_TILE]f32 } {
+    var v_ub: [Q_TILE]VecF = @splat(@splat(0.0));
+    var v_mid: [Q_TILE]VecF = @splat(@splat(0.0));
+    const v_half: VecF = @splat(0.5);
     var d: usize = 0;
+    while (d + VecLen <= dim) : (d += VecLen) {
+        const mnv: VecI8 = bmin[d..][0..VecLen].*;
+        const mxv: VecI8 = bmax[d..][0..VecLen].*;
+        const mn_f: VecF = @floatFromInt(@as(VecI, mnv));
+        const mx_f: VecF = @floatFromInt(@as(VecI, mxv));
+        const mid_f: VecF = (mn_f + mx_f) * v_half;
+        inline for (0..Q_TILE) |k| {
+            const off = k * q_stride + d;
+            const qp_v: VecF = qp_base[off..][0..VecLen].*;
+            const qn_v: VecF = qn_base[off..][0..VecLen].*;
+            const qf_v: VecF = qf_base[off..][0..VecLen].*;
+            v_ub[k] = @mulAdd(VecF, qp_v, mx_f, v_ub[k]);
+            v_ub[k] = @mulAdd(VecF, qn_v, mn_f, v_ub[k]);
+            v_mid[k] = @mulAdd(VecF, qf_v, mid_f, v_mid[k]);
+        }
+    }
+    var ub_s: [Q_TILE]f32 = undefined;
+    var mid_s: [Q_TILE]f32 = undefined;
+    inline for (0..Q_TILE) |k| {
+        ub_s[k] = @reduce(.Add, v_ub[k]);
+        mid_s[k] = @reduce(.Add, v_mid[k]);
+    }
+    while (d < dim) : (d += 1) {
+        const mn: f32 = @floatFromInt(bmin[d]);
+        const mx: f32 = @floatFromInt(bmax[d]);
+        const mid_v: f32 = 0.5 * (mn + mx);
+        inline for (0..Q_TILE) |k| {
+            const off = k * q_stride + d;
+            ub_s[k] += qp_base[off] * mx + qn_base[off] * mn;
+            mid_s[k] += qf_base[off] * mid_v;
+        }
+    }
+    return .{ .ub = ub_s, .mid = mid_s };
+}
+
+/// Exact integer SIMD L2 norm of per-coordinate max(|bmin|, |bmax|).
+/// Each lane's squared max is <= 128^2 = 16384; accumulating in u32 chunks of
+/// up to 16384 elements (<= 2.68e8 per lane) into u64 is overflow-free and
+/// bit-exact with scalar f64 accumulation.
+inline fn boxMaxL2F64(bmin: [*]const i8, bmax: [*]const i8, dim: usize) f64 {
+    var total_u64: u64 = 0;
+    var d: usize = 0;
+    while (d + VecLen <= dim) {
+        var acc: VecU = @splat(0);
+        const chunk_end = @min(dim, d + 4096 * VecLen);
+        while (d + VecLen <= chunk_end) : (d += VecLen) {
+            const mnv: VecI8 = bmin[d..][0..VecLen].*;
+            const mxv: VecI8 = bmax[d..][0..VecLen].*;
+            const av: VecU = @abs(@as(VecI, mnv));
+            const bv: VecU = @abs(@as(VecI, mxv));
+            const mv: VecU = @max(av, bv);
+            acc += mv * mv;
+        }
+        total_u64 += @as(u64, @reduce(.Add, acc));
+    }
     while (d < dim) : (d += 1) {
         const a: u32 = @abs(@as(i32, bmin[d]));
         const b: u32 = @abs(@as(i32, bmax[d]));
-        const m: f64 = @floatFromInt(@max(a, b));
-        s2 += m * m;
+        const m: u64 = @max(a, b);
+        total_u64 += m * m;
     }
-    return @sqrt(s2);
+    return @sqrt(@as(f64, @floatFromInt(total_u64)));
 }
 
 const MlaBoxJob = struct {
@@ -612,16 +845,15 @@ const MlaBoxJob = struct {
     d_pe: usize,
     raw_boxes: [*]const u8,
     rec_stride: usize,
-    b_lo: usize,
-    b_hi: usize,
     n_boxes: usize,
     c_dc: f64,
     c_dpe: f64,
     out_ub: [*]f32,
     out_mid: [*]f32,
+    use_nta: bool,
 };
 
-fn mlaBoxWorker(job: *MlaBoxJob) void {
+fn mlaBoxRange(comptime nta: bool, job: *const MlaBoxJob, b_lo: usize, b_hi: usize) void {
     const d_c = job.d_c;
     const d_pe = job.d_pe;
     const off_bmax_c = d_c;
@@ -629,9 +861,14 @@ fn mlaBoxWorker(job: *MlaBoxJob) void {
     const off_bmax_pe = 2 * d_c + d_pe;
     const off_sc_c = 2 * d_c + 2 * d_pe;
     const off_sc_pe = off_sc_c + 2;
+    const pf_bytes = off_sc_pe + 2;
+    const pf_ahead: usize = 2;
 
-    var b: usize = job.b_lo;
-    while (b < job.b_hi) : (b += 1) {
+    var b: usize = b_lo;
+    while (b < b_hi) : (b += 1) {
+        if (b + pf_ahead < b_hi) {
+            prefetchRecord(job.raw_boxes + (b + pf_ahead) * job.rec_stride, pf_bytes, nta);
+        }
         const rec = job.raw_boxes + b * job.rec_stride;
         const bmin_c: [*]const i8 = @ptrCast(rec);
         const bmax_c: [*]const i8 = @ptrCast(rec + off_bmax_c);
@@ -644,6 +881,33 @@ fn mlaBoxWorker(job: *MlaBoxJob) void {
         const kpe_term = job.c_dpe * boxMaxL2F64(bmin_pe, bmax_pe, d_pe) * @as(f64, sc_pe);
 
         var q: usize = 0;
+        while (q + Q_TILE <= job.nq) : (q += Q_TILE) {
+            const rc = dotI8PairSimdTile4(
+                job.qc_pos + q * d_c,
+                job.qc_neg + q * d_c,
+                job.qc + q * d_c,
+                d_c,
+                bmin_c,
+                bmax_c,
+                d_c,
+            );
+            const rpe = dotI8PairSimdTile4(
+                job.qpe_pos + q * d_pe,
+                job.qpe_neg + q * d_pe,
+                job.qpe + q * d_pe,
+                d_pe,
+                bmin_pe,
+                bmax_pe,
+                d_pe,
+            );
+            inline for (0..Q_TILE) |k| {
+                const qk = q + k;
+                const margin: f32 = @floatCast(job.qc_l2[qk] * kc_term + job.qpe_l2[qk] * kpe_term);
+                const idx = qk * job.n_boxes + b;
+                job.out_ub[idx] = rc.ub[k] * sc_c + rpe.ub[k] * sc_pe + margin;
+                job.out_mid[idx] = rc.mid[k] * sc_c + rpe.mid[k] * sc_pe;
+            }
+        }
         while (q < job.nq) : (q += 1) {
             const rc = dotI8PairSimd(
                 job.qc_pos + q * d_c,
@@ -668,6 +932,251 @@ fn mlaBoxWorker(job: *MlaBoxJob) void {
         }
     }
 }
+
+fn runMlaBoxRange(ctx: *const anyopaque, lo: usize, hi: usize) void {
+    const job: *const MlaBoxJob = @ptrCast(@alignCast(ctx));
+    if (job.use_nta) {
+        mlaBoxRange(true, job, lo, hi);
+    } else {
+        mlaBoxRange(false, job, lo, hi);
+    }
+}
+
+const SboxJob = struct {
+    q_pos: [*]const f32,
+    q_neg: [*]const f32,
+    q_f: [*]const f32,
+    q_l2: [*]const f64,
+    h_idx: usize,
+    di: usize,
+    raw_sboxes: [*]const u8,
+    rec_stride: usize,
+    inv_sq: f32,
+    c_d: f64,
+    sum_guard: f32,
+    out_ub: [*]f32,
+    out_mid: [*]f32,
+    use_nta: bool,
+};
+
+fn sboxRange(comptime nta: bool, job: *const SboxJob, b_lo: usize, b_hi: usize) void {
+    const di = job.di;
+    const off_bmax = di;
+    const off_bs = 2 * di;
+    const pf_bytes = off_bs + 2;
+    const pf_ahead: usize = 4;
+
+    var b: usize = b_lo;
+    while (b < b_hi) : (b += 1) {
+        if (b + pf_ahead < b_hi) {
+            prefetchRecord(job.raw_sboxes + (b + pf_ahead) * job.rec_stride, pf_bytes, nta);
+        }
+        const rec = job.raw_sboxes + b * job.rec_stride;
+        const bmin: [*]const i8 = @ptrCast(rec);
+        const bmax: [*]const i8 = @ptrCast(rec + off_bmax);
+        const bs = readF16AsF32(rec + off_bs);
+        const k_term = job.c_d * boxMaxL2F64(bmin, bmax, di) * @as(f64, bs);
+
+        var acc_ub: f32 = 0.0;
+        var acc_mid: f32 = 0.0;
+        var h: usize = 0;
+        while (h + Q_TILE <= job.h_idx) : (h += Q_TILE) {
+            const r = dotI8PairSimdTile4(
+                job.q_pos + h * di,
+                job.q_neg + h * di,
+                job.q_f + h * di,
+                di,
+                bmin,
+                bmax,
+                di,
+            );
+            inline for (0..Q_TILE) |k| {
+                const u = r.ub[k] * bs + @as(f32, @floatCast(job.q_l2[h + k] * k_term));
+                const m = r.mid[k] * bs;
+                if (u > 0.0) acc_ub += u;
+                if (m > 0.0) acc_mid += m;
+            }
+        }
+        while (h < job.h_idx) : (h += 1) {
+            const r = dotI8PairSimd(
+                job.q_pos + h * di,
+                job.q_neg + h * di,
+                job.q_f + h * di,
+                bmin,
+                bmax,
+                di,
+            );
+            const u = r.ub * bs + @as(f32, @floatCast(job.q_l2[h] * k_term));
+            const m = r.mid * bs;
+            if (u > 0.0) acc_ub += u;
+            if (m > 0.0) acc_mid += m;
+        }
+        const ub_base: f32 = acc_ub * job.inv_sq;
+        job.out_ub[b] = ub_base + job.sum_guard * ub_base;
+        job.out_mid[b] = acc_mid * job.inv_sq;
+    }
+}
+
+fn runSboxRange(ctx: *const anyopaque, lo: usize, hi: usize) void {
+    const job: *const SboxJob = @ptrCast(@alignCast(ctx));
+    if (job.use_nta) {
+        sboxRange(true, job, lo, hi);
+    } else {
+        sboxRange(false, job, lo, hi);
+    }
+}
+
+// Persistent physical-core spin-wait worker pool for box scoring (Linux/macOS POSIX pthreads).
+// Eliminates per-layer pthread_create/join latency while keeping workers pinned 1:1 to
+// physical cores first (avoiding SMT L1D/L2/AVX-512 pipe contention on e.g. 9800X3D).
+const RangeFn = *const fn (*const anyopaque, usize, usize) void;
+
+const ScorePool = struct {
+    const max_workers = MAX_SCORE_THREADS - 1;
+    const spin_iters: usize = 40_000;
+
+    call_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    wake_mu: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    wake_cv: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
+
+    topo_ready: bool = false,
+    topo: CpuTopology = .{},
+    spawned: usize = 0,
+    workers: [max_workers]Thread = undefined,
+
+    // Reusable scratch buffers (eliminates per-query malloc/free under call_mu)
+    scratch_f32: []f32 = &.{},
+    scratch_f64: []f64 = &.{},
+
+    generation: std.atomic.Value(usize) align(64) = .init(0),
+    active_workers: std.atomic.Value(usize) align(64) = .init(0),
+    done_count: std.atomic.Value(usize) align(64) = .init(0),
+    parked_count: std.atomic.Value(usize) align(64) = .init(0),
+
+    cur_fn: RangeFn = undefined,
+    cur_ctx: *const anyopaque = undefined,
+    cur_total: usize = 0,
+    cur_nt: usize = 1,
+
+    fn ensureTopo(self: *ScorePool) void {
+        if (!self.topo_ready) {
+            self.topo = discoverTopology();
+            self.topo_ready = true;
+        }
+    }
+
+    fn ensureScratch(self: *ScorePool, need_f32: usize, need_f64: usize) bool {
+        const alloc = std.heap.c_allocator;
+        if (self.scratch_f32.len < need_f32) {
+            const next = alloc.alloc(f32, need_f32) catch return false;
+            if (self.scratch_f32.len > 0) alloc.free(self.scratch_f32);
+            self.scratch_f32 = next;
+        }
+        if (self.scratch_f64.len < need_f64) {
+            const next = alloc.alloc(f64, need_f64) catch return false;
+            if (self.scratch_f64.len > 0) alloc.free(self.scratch_f64);
+            self.scratch_f64 = next;
+        }
+        return true;
+    }
+
+    fn ensureWorkers(self: *ScorePool, want_workers: usize, start_gen: usize) usize {
+        const cap = @min(want_workers, max_workers);
+        while (self.spawned < cap) {
+            const id = self.spawned;
+            self.workers[id] = Thread.spawn(.{}, workerMain, .{ self, id, start_gen }) catch break;
+            self.spawned += 1;
+        }
+        return self.spawned;
+    }
+
+    fn workerMain(self: *ScorePool, id: usize, start_gen: usize) void {
+        // Worker id runs slice id + 1; pin to physical core id + 1 when topology is known.
+        if (id + 1 < self.topo.total) {
+            pinCurrentThread(self.topo.cpus[id + 1]);
+        }
+        var seen: usize = start_gen;
+        while (true) {
+            var spins: usize = 0;
+            while (self.generation.load(.acquire) == seen) {
+                if (spins < spin_iters) {
+                    std.atomic.spinLoopHint();
+                    spins += 1;
+                } else {
+                    _ = std.c.pthread_mutex_lock(&self.wake_mu);
+                    _ = self.parked_count.fetchAdd(1, .seq_cst);
+                    while (self.generation.load(.seq_cst) == seen) {
+                        _ = std.c.pthread_cond_wait(&self.wake_cv, &self.wake_mu);
+                    }
+                    _ = self.parked_count.fetchSub(1, .seq_cst);
+                    _ = std.c.pthread_mutex_unlock(&self.wake_mu);
+                }
+            }
+            seen = self.generation.load(.acquire);
+            const active = self.active_workers.load(.acquire);
+            if (id < active) {
+                const nt = self.cur_nt;
+                const total = self.cur_total;
+                const slice_idx = id + 1;
+                const lo = (slice_idx * total) / nt;
+                const hi = ((slice_idx + 1) * total) / nt;
+                if (lo < hi) {
+                    self.cur_fn(self.cur_ctx, lo, hi);
+                }
+                _ = self.done_count.fetchAdd(1, .release);
+            }
+        }
+    }
+
+    fn dispatch(self: *ScorePool, func: RangeFn, ctx: *const anyopaque, total: usize, nt_req: usize) void {
+        const want = @max(1, @min(nt_req, @min(total, MAX_SCORE_THREADS)));
+        if (want == 1) {
+            func(ctx, 0, total);
+            return;
+        }
+        const cur_gen = self.generation.load(.acquire);
+        const avail_workers = self.ensureWorkers(want - 1, cur_gen);
+        const nt = @min(want, avail_workers + 1);
+        if (nt == 1) {
+            func(ctx, 0, total);
+            return;
+        }
+        const active = nt - 1;
+        self.cur_fn = func;
+        self.cur_ctx = ctx;
+        self.cur_total = total;
+        self.cur_nt = nt;
+        self.active_workers.store(active, .release);
+        self.done_count.store(0, .release);
+
+        // SeqCst pair with worker parking (Dekker barrier): zero lost wakeups.
+        _ = self.generation.fetchAdd(1, .seq_cst);
+        if (self.parked_count.load(.seq_cst) > 0) {
+            _ = std.c.pthread_mutex_lock(&self.wake_mu);
+            _ = std.c.pthread_cond_broadcast(&self.wake_cv);
+            _ = std.c.pthread_mutex_unlock(&self.wake_mu);
+        }
+
+        // Calling thread executes slice 0 immediately.
+        const hi0 = total / nt;
+        if (hi0 > 0) {
+            func(ctx, 0, hi0);
+        }
+
+        // Wait for active workers to finish.
+        var spins: usize = 0;
+        while (self.done_count.load(.acquire) < active) {
+            if (spins < spin_iters) {
+                std.atomic.spinLoopHint();
+                spins += 1;
+            } else {
+                Thread.yield() catch {};
+            }
+        }
+    }
+};
+
+var g_score_pool: ScorePool = .{};
 
 pub export fn hkv_dcbox_score_mla(
     qc_opt: ?[*]const f32,
@@ -695,6 +1204,87 @@ pub export fn hkv_dcbox_score_mla(
     const d_pe: usize = @intCast(d_pe_i);
     if (rec_stride < 2 * d_c + 2 * d_pe + 4) return -1;
 
+    const pow2_m22: f64 = math.ldexp(@as(f64, 1.0), -22);
+    const c_dc: f64 = @as(f64, @floatFromInt(d_c + 4)) * pow2_m22;
+    const c_dpe: f64 = @as(f64, @floatFromInt(d_pe + 4)) * pow2_m22;
+
+    if (comptime Thread.use_pthreads) {
+        _ = std.c.pthread_mutex_lock(&g_score_pool.call_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_score_pool.call_mu);
+        g_score_pool.ensureTopo();
+
+        const n_c = nq * d_c;
+        const n_pe = nq * d_pe;
+        if (!g_score_pool.ensureScratch(2 * n_c + 2 * n_pe, 2 * nq)) return -1;
+
+        const qc_pos = g_score_pool.scratch_f32[0..n_c];
+        const qc_neg = g_score_pool.scratch_f32[n_c .. 2 * n_c];
+        const qpe_pos = g_score_pool.scratch_f32[2 * n_c .. 2 * n_c + n_pe];
+        const qpe_neg = g_score_pool.scratch_f32[2 * n_c + n_pe .. 2 * n_c + 2 * n_pe];
+        const qc_l2 = g_score_pool.scratch_f64[0..nq];
+        const qpe_l2 = g_score_pool.scratch_f64[nq .. 2 * nq];
+
+        var q: usize = 0;
+        while (q < nq) : (q += 1) {
+            var sc2: f64 = 0.0;
+            var d: usize = 0;
+            while (d < d_c) : (d += 1) {
+                const v = qc[q * d_c + d];
+                qc_pos[q * d_c + d] = if (v > 0.0) v else 0.0;
+                qc_neg[q * d_c + d] = if (v < 0.0) v else 0.0;
+                sc2 += @as(f64, v) * @as(f64, v);
+            }
+            qc_l2[q] = @sqrt(sc2);
+
+            var spe2: f64 = 0.0;
+            d = 0;
+            while (d < d_pe) : (d += 1) {
+                const v = qpe[q * d_pe + d];
+                qpe_pos[q * d_pe + d] = if (v > 0.0) v else 0.0;
+                qpe_neg[q * d_pe + d] = if (v < 0.0) v else 0.0;
+                spe2 += @as(f64, v) * @as(f64, v);
+            }
+            qpe_l2[q] = @sqrt(spe2);
+        }
+
+        const l3 = g_score_pool.topo.l3_bytes;
+        const index_bytes = n_boxes *| rec_stride;
+        const use_nta = (l3 > 0) and (index_bytes > (l3 * 3) / 4);
+
+        const job = MlaBoxJob{
+            .qc_pos = qc_pos.ptr,
+            .qc_neg = qc_neg.ptr,
+            .qc = qc,
+            .qpe_pos = qpe_pos.ptr,
+            .qpe_neg = qpe_neg.ptr,
+            .qpe = qpe,
+            .qc_l2 = qc_l2.ptr,
+            .qpe_l2 = qpe_l2.ptr,
+            .nq = nq,
+            .d_c = d_c,
+            .d_pe = d_pe,
+            .raw_boxes = raw_boxes,
+            .rec_stride = rec_stride,
+            .n_boxes = n_boxes,
+            .c_dc = c_dc,
+            .c_dpe = c_dpe,
+            .out_ub = out_ub,
+            .out_mid = out_mid,
+            .use_nta = use_nta,
+        };
+
+        const nt: usize = if (n_boxes < 256)
+            1
+        else if (num_threads <= 0)
+            g_score_pool.topo.physical
+        else
+            @min(@as(usize, @intCast(num_threads)), MAX_SCORE_THREADS);
+
+        g_score_pool.dispatch(runMlaBoxRange, @ptrCast(&job), n_boxes, nt);
+        return 0;
+    }
+
+    // Fallback for non-POSIX platforms (Windows): single-call allocation & Thread.spawn.
     const alloc = std.heap.c_allocator;
     const qc_pos = alloc.alloc(f32, nq * d_c) catch return -1;
     defer alloc.free(qc_pos);
@@ -732,80 +1322,28 @@ pub export fn hkv_dcbox_score_mla(
         qpe_l2[q] = @sqrt(spe2);
     }
 
-    const pow2_m22: f64 = math.ldexp(@as(f64, 1.0), -22);
-    const c_dc: f64 = @as(f64, @floatFromInt(d_c + 4)) * pow2_m22;
-    const c_dpe: f64 = @as(f64, @floatFromInt(d_pe + 4)) * pow2_m22;
-
-    var nt: usize = if (num_threads <= 1) 1 else @min(@as(usize, @intCast(num_threads)), MAX_SCORE_THREADS);
-    if (n_boxes < 256 or nt == 1) {
-        var job = MlaBoxJob{
-            .qc_pos = qc_pos.ptr,
-            .qc_neg = qc_neg.ptr,
-            .qc = qc,
-            .qpe_pos = qpe_pos.ptr,
-            .qpe_neg = qpe_neg.ptr,
-            .qpe = qpe,
-            .qc_l2 = qc_l2.ptr,
-            .qpe_l2 = qpe_l2.ptr,
-            .nq = nq,
-            .d_c = d_c,
-            .d_pe = d_pe,
-            .raw_boxes = raw_boxes,
-            .rec_stride = rec_stride,
-            .b_lo = 0,
-            .b_hi = n_boxes,
-            .n_boxes = n_boxes,
-            .c_dc = c_dc,
-            .c_dpe = c_dpe,
-            .out_ub = out_ub,
-            .out_mid = out_mid,
-        };
-        mlaBoxWorker(&job);
-        return 0;
-    }
-    if (nt > n_boxes) nt = n_boxes;
-
-    var threads: [MAX_SCORE_THREADS]Thread = undefined;
-    var jobs: [MAX_SCORE_THREADS]MlaBoxJob = undefined;
-    const step = (n_boxes + nt - 1) / nt;
-    var launched: usize = 0;
-    var t: usize = 0;
-    while (t < nt) : (t += 1) {
-        const lo = t * step;
-        if (lo >= n_boxes) break;
-        const hi = @min(lo + step, n_boxes);
-        jobs[launched] = MlaBoxJob{
-            .qc_pos = qc_pos.ptr,
-            .qc_neg = qc_neg.ptr,
-            .qc = qc,
-            .qpe_pos = qpe_pos.ptr,
-            .qpe_neg = qpe_neg.ptr,
-            .qpe = qpe,
-            .qc_l2 = qc_l2.ptr,
-            .qpe_l2 = qpe_l2.ptr,
-            .nq = nq,
-            .d_c = d_c,
-            .d_pe = d_pe,
-            .raw_boxes = raw_boxes,
-            .rec_stride = rec_stride,
-            .b_lo = lo,
-            .b_hi = hi,
-            .n_boxes = n_boxes,
-            .c_dc = c_dc,
-            .c_dpe = c_dpe,
-            .out_ub = out_ub,
-            .out_mid = out_mid,
-        };
-        threads[launched] = Thread.spawn(.{}, mlaBoxWorker, .{&jobs[launched]}) catch {
-            mlaBoxWorker(&jobs[launched]);
-            continue;
-        };
-        launched += 1;
-    }
-    var j_idx: usize = 0;
-    while (j_idx < launched) : (j_idx += 1) {
-        threads[j_idx].join();
-    }
+    const job = MlaBoxJob{
+        .qc_pos = qc_pos.ptr,
+        .qc_neg = qc_neg.ptr,
+        .qc = qc,
+        .qpe_pos = qpe_pos.ptr,
+        .qpe_neg = qpe_neg.ptr,
+        .qpe = qpe,
+        .qc_l2 = qc_l2.ptr,
+        .qpe_l2 = qpe_l2.ptr,
+        .nq = nq,
+        .d_c = d_c,
+        .d_pe = d_pe,
+        .raw_boxes = raw_boxes,
+        .rec_stride = rec_stride,
+        .n_boxes = n_boxes,
+        .c_dc = c_dc,
+        .c_dpe = c_dpe,
+        .out_ub = out_ub,
+        .out_mid = out_mid,
+        .use_nta = false,
+    };
+    runMlaBoxRange(@ptrCast(&job), 0, n_boxes);
     return 0;
 }
 
@@ -831,6 +1369,59 @@ pub export fn hkv_sbox_score_qwen4(
     const di: usize = @intCast(di_i);
     if (rec_stride < 2 * di + 2) return -1;
 
+    const c_d: f64 = @as(f64, @floatFromInt(di + 4)) * math.ldexp(@as(f64, 1.0), -22);
+    const sum_guard: f32 = @floatCast(@as(f64, @floatFromInt(h_idx + 2)) * math.ldexp(@as(f64, 1.0), -22));
+
+    if (comptime Thread.use_pthreads) {
+        _ = std.c.pthread_mutex_lock(&g_score_pool.call_mu);
+        defer _ = std.c.pthread_mutex_unlock(&g_score_pool.call_mu);
+        g_score_pool.ensureTopo();
+
+        const n_q = h_idx * di;
+        if (!g_score_pool.ensureScratch(2 * n_q, h_idx)) return -1;
+        const q_pos = g_score_pool.scratch_f32[0..n_q];
+        const q_neg = g_score_pool.scratch_f32[n_q .. 2 * n_q];
+        const q_l2 = g_score_pool.scratch_f64[0..h_idx];
+
+        var h: usize = 0;
+        while (h < h_idx) : (h += 1) {
+            var s2: f64 = 0.0;
+            var d: usize = 0;
+            while (d < di) : (d += 1) {
+                const v = q_f[h * di + d];
+                q_pos[h * di + d] = if (v > 0.0) v else 0.0;
+                q_neg[h * di + d] = if (v < 0.0) v else 0.0;
+                s2 += @as(f64, v) * @as(f64, v);
+            }
+            q_l2[h] = @sqrt(s2);
+        }
+
+        const l3 = g_score_pool.topo.l3_bytes;
+        const index_bytes = n_sboxes *| rec_stride;
+        const use_nta = (l3 > 0) and (index_bytes > (l3 * 3) / 4);
+
+        const job = SboxJob{
+            .q_pos = q_pos.ptr,
+            .q_neg = q_neg.ptr,
+            .q_f = q_f,
+            .q_l2 = q_l2.ptr,
+            .h_idx = h_idx,
+            .di = di,
+            .raw_sboxes = raw_sboxes,
+            .rec_stride = rec_stride,
+            .inv_sq = inv_sq,
+            .c_d = c_d,
+            .sum_guard = sum_guard,
+            .out_ub = out_ub,
+            .out_mid = out_mid,
+            .use_nta = use_nta,
+        };
+
+        const nt: usize = if (n_sboxes < 512) 1 else g_score_pool.topo.physical;
+        g_score_pool.dispatch(runSboxRange, @ptrCast(&job), n_sboxes, nt);
+        return 0;
+    }
+
     const alloc = std.heap.c_allocator;
     const q_pos = alloc.alloc(f32, h_idx * di) catch return -1;
     defer alloc.free(q_pos);
@@ -852,39 +1443,22 @@ pub export fn hkv_sbox_score_qwen4(
         q_l2[h] = @sqrt(s2);
     }
 
-    const c_d: f64 = @as(f64, @floatFromInt(di + 4)) * math.ldexp(@as(f64, 1.0), -22);
-    const off_bmax = di;
-    const off_bs = 2 * di;
-
-    var b: usize = 0;
-    while (b < n_sboxes) : (b += 1) {
-        const rec = raw_sboxes + b * rec_stride;
-        const bmin: [*]const i8 = @ptrCast(rec);
-        const bmax: [*]const i8 = @ptrCast(rec + off_bmax);
-        const bs = readF16AsF32(rec + off_bs);
-        const k_term = c_d * boxMaxL2F64(bmin, bmax, di) * @as(f64, bs);
-
-        var acc_ub: f32 = 0.0;
-        var acc_mid: f32 = 0.0;
-        h = 0;
-        while (h < h_idx) : (h += 1) {
-            const r = dotI8PairSimd(
-                q_pos.ptr + h * di,
-                q_neg.ptr + h * di,
-                q_f + h * di,
-                bmin,
-                bmax,
-                di,
-            );
-            const u = r.ub * bs + @as(f32, @floatCast(q_l2[h] * k_term));
-            const m = r.mid * bs;
-            if (u > 0.0) acc_ub += u;
-            if (m > 0.0) acc_mid += m;
-        }
-        const ub_base: f32 = acc_ub * inv_sq;
-        const sum_guard: f32 = @floatCast(@as(f64, @floatFromInt(h_idx + 2)) * math.ldexp(@as(f64, 1.0), -22));
-        out_ub[b] = ub_base + sum_guard * ub_base;
-        out_mid[b] = acc_mid * inv_sq;
-    }
+    const job = SboxJob{
+        .q_pos = q_pos.ptr,
+        .q_neg = q_neg.ptr,
+        .q_f = q_f,
+        .q_l2 = q_l2.ptr,
+        .h_idx = h_idx,
+        .di = di,
+        .raw_sboxes = raw_sboxes,
+        .rec_stride = rec_stride,
+        .inv_sq = inv_sq,
+        .c_d = c_d,
+        .sum_guard = sum_guard,
+        .out_ub = out_ub,
+        .out_mid = out_mid,
+        .use_nta = false,
+    };
+    runSboxRange(@ptrCast(&job), 0, n_sboxes);
     return 0;
 }

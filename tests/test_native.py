@@ -171,3 +171,77 @@ def test_zig_simd_qwen4_sbox_and_mla_dcbox_exact_parity():
     )
     np.testing.assert_allclose(ub_m, ub_m_ref, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(mid_m, mid_m_ref, rtol=1e-4, atol=1e-4)
+
+
+@_needs_native
+def test_zig_simd_edge_shapes_i8_min_and_pool_reuse():
+    """Verify Q_TILE=4 + remainder paths, non-SIMD-aligned dims, i8=-128 abs, and pool reuse."""
+    rng = np.random.default_rng(9800)
+
+    # Non-multiple-of-16 dim + i8=-128 extreme + >512 sboxes (triggers persistent pool)
+    for H_idx, Di, Ns in ((1, 63, 600), (5, 65, 700), (4, 128, 1024)):
+        q_f = rng.standard_normal((H_idx, Di)).astype(np.float32)
+        sbox_dt = np.dtype(
+            [("bmin", np.int8, (Di,)), ("bmax", np.int8, (Di,)), ("bscale", np.float16), ("pad", np.uint16)],
+            align=False,
+        )
+        srecs = np.empty((Ns,), dtype=sbox_dt)
+        srecs["bmin"] = rng.integers(-128, 1, size=(Ns, Di), dtype=np.int8)
+        srecs["bmax"] = rng.integers(0, 128, size=(Ns, Di), dtype=np.int8)
+        # Force -128 extreme values in box 0 and box Ns-1 to verify overflow-free SIMD abs/L2
+        srecs["bmin"][0, :] = -128
+        srecs["bmax"][0, :] = 127
+        srecs["bmin"][-1, :] = -128
+        srecs["bmax"][-1, :] = -128
+        srecs["bscale"] = rng.uniform(0.01, 0.25, size=(Ns,)).astype(np.float16)
+        srecs["pad"] = 0
+        inv_sq = 1.0 / math.sqrt(Di)
+
+        ub_z, mid_z = native_sbox_score_qwen4(q_f, srecs, sbox_dt.itemsize, Ns, inv_sq)
+
+        q_pos = np.maximum(q_f, 0.0)
+        q_neg = np.minimum(q_f, 0.0)
+        q_l2 = np.linalg.norm(q_f.astype(np.float64), axis=-1, keepdims=True)
+        bmin_f = srecs["bmin"].astype(np.float32)
+        bmax_f = srecs["bmax"].astype(np.float32)
+        bs_f = srecs["bscale"].astype(np.float32)
+        k_l2 = np.linalg.norm(np.maximum(np.abs(bmin_f), np.abs(bmax_f)).astype(np.float64), axis=-1)
+        margin = ((Di + 4) * (2.0**-22) * (q_l2 * (k_l2 * bs_f.astype(np.float64))[None, :])).astype(np.float32)
+        ub_ref = np.maximum((q_pos @ bmax_f.T + q_neg @ bmin_f.T) * bs_f[None, :] + margin, 0.0).sum(axis=0) * inv_sq
+        sum_guard = (H_idx + 2) * (2.0**-22)
+        ub_ref = ub_ref + sum_guard * ub_ref
+        mid_ref = np.maximum((q_f @ ((bmin_f + bmax_f) * 0.5).T) * bs_f[None, :], 0.0).sum(axis=0) * inv_sq
+
+        np.testing.assert_allclose(ub_z, ub_ref, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(mid_z, mid_ref, rtol=1e-5, atol=1e-5)
+
+    # MLA DC-Box across odd nq (1, 3, 5) + odd dims + varying thread counts (1, 4, 8) on persistent pool
+    for nq, d_c, d_pe, Nb in ((1, 63, 17, 600), (5, 129, 33, 800)):
+        qc = rng.standard_normal((nq, d_c)).astype(np.float32)
+        qpe = rng.standard_normal((nq, d_pe)).astype(np.float32)
+        box_dt = np.dtype(
+            [
+                ("bmin_c", np.int8, (d_c,)),
+                ("bmax_c", np.int8, (d_c,)),
+                ("bmin_pe", np.int8, (d_pe,)),
+                ("bmax_pe", np.int8, (d_pe,)),
+                ("sc_c", np.float16),
+                ("sc_pe", np.float16),
+            ],
+            align=False,
+        )
+        boxes = np.empty((Nb,), dtype=box_dt)
+        boxes["bmin_c"] = rng.integers(-128, 1, size=(Nb, d_c), dtype=np.int8)
+        boxes["bmax_c"] = rng.integers(0, 128, size=(Nb, d_c), dtype=np.int8)
+        boxes["bmin_pe"] = rng.integers(-128, 1, size=(Nb, d_pe), dtype=np.int8)
+        boxes["bmax_pe"] = rng.integers(0, 128, size=(Nb, d_pe), dtype=np.int8)
+        boxes["bmin_c"][0, :] = -128
+        boxes["bmax_c"][0, :] = -128
+        boxes["sc_c"] = rng.uniform(0.01, 0.25, size=(Nb,)).astype(np.float16)
+        boxes["sc_pe"] = rng.uniform(0.01, 0.25, size=(Nb,)).astype(np.float16)
+
+        ub1, mid1 = native_dcbox_score_mla(qc, qpe, boxes, box_dt.itemsize, Nb, num_threads=1)
+        for nt in (4, 8):
+            ubn, midn = native_dcbox_score_mla(qc, qpe, boxes, box_dt.itemsize, Nb, num_threads=nt)
+            np.testing.assert_array_equal(ubn, ub1)
+            np.testing.assert_array_equal(midn, mid1)
