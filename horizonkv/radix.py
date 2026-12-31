@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import heapq
 import hmac
 import json
 import os
@@ -1868,26 +1869,30 @@ class RadixColdStore:
                     child_counts[pk] = child_counts.get(pk, 0) + 1
 
             resolved_root = self.root.resolve()
-            while total > cap:
-                # Eligible leaves: zero live children, no active pins, and no in-flight writes
-                candidates = [
-                    (float(entry.get("last_access", 0.0)), nk)
-                    for nk, entry in nodes.items()
-                    if child_counts.get(nk, 0) == 0
-                    and self._direct_pins.get(nk, 0) == 0
-                    and nk not in self._inflight_writes
-                    and nk not in self._async_keys
-                    and not _is_generation_pinned(resolved_root, f"radix_{nk}")
-                ]
-                if not candidates:
-                    break
-                candidates.sort()
-                _, victim = candidates[0]
+            # Oldest-first heap of leaves; a parent joins once its last child is evicted
+            leaves = [
+                (float(entry.get("last_access", 0.0)), nk)
+                for nk, entry in nodes.items()
+                if child_counts.get(nk, 0) == 0
+            ]
+            heapq.heapify(leaves)
+            while total > cap and leaves:
+                _, victim = heapq.heappop(leaves)
+                # Skip leaves with active pins or in-flight writes
+                if (
+                    self._direct_pins.get(victim, 0) != 0
+                    or victim in self._inflight_writes
+                    or victim in self._async_keys
+                    or _is_generation_pinned(resolved_root, f"radix_{victim}")
+                ):
+                    continue
                 ventry = nodes.pop(victim)
                 total -= int(ventry.get("disk_bytes", 0))
                 pk = str(ventry.get("parent_key", ""))
                 if pk in child_counts:
-                    child_counts[pk] = max(0, child_counts[pk] - 1)
+                    child_counts[pk] -= 1
+                    if child_counts[pk] == 0:
+                        heapq.heappush(leaves, (float(nodes[pk].get("last_access", 0.0)), pk))
                 self._index_ram_cache.pop(victim, None)
                 self._dirty_touches.pop(victim, None)
                 vpath = self._node_path(victim)
