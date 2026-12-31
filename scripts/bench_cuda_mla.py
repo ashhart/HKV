@@ -990,6 +990,11 @@ def main() -> None:
     else:
         session_dir = args.session_dir
         session_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        free_gib = shutil.disk_usage(session_dir).free / (1024**3)
+        print(f"Session dir: {session_dir.resolve()} ({free_gib:.1f} GiB free)")
+    except OSError:
+        print(f"Session dir: {session_dir}")
 
     try:
         prefill_stats = None
