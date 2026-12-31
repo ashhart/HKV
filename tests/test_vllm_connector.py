@@ -3862,3 +3862,217 @@ def test_vllm_inflight_chunked_prefill_cleaned_on_finish(tmp_path: Path) -> None
         }
         conn.build_connector_meta(sched_abort)
         assert "req-aborted" not in conn._inflight_prefill
+
+
+def test_vllm_use_o_direct_config_and_roundtrip(tmp_path: Path) -> None:
+    """`use_o_direct` plumbs cleanly through `HorizonKVConnectorConfig`, `from_vllm_config`,
+    save sessions, and load sessions with exact round-trip parity."""
+    torch.manual_seed(707)
+    nvme_dir = tmp_path / "nvme_odirect"
+    d_c, d_pe, num_layers, T, block_size = 64, 16, 2, 512, 16
+
+    @dataclass
+    class _HF:
+        kv_lora_rank: int = d_c
+        qk_rope_head_dim: int = d_pe
+        num_hidden_layers: int = num_layers
+
+    @dataclass
+    class _MC:
+        hf_config: _HF = field(default_factory=_HF)
+        dtype: torch.dtype = torch.bfloat16
+        model: str = "test/mla"
+
+    @dataclass
+    class _CC:
+        block_size: int = 16
+
+    @dataclass
+    class _DC:
+        device_type: str = "cpu"
+
+    @dataclass
+    class _KVT:
+        kv_connector_extra_config: dict = field(
+            default_factory=lambda: {
+                "nvme_dir": str(nvme_dir),
+                "sink": 16,
+                "hot_window": 64,
+                "box_block_size": 16,
+                "use_o_direct": True,
+                "async_save": True,
+                "load_workers": 2,
+            }
+        )
+
+    @dataclass
+    class _VC:
+        model_config: _MC = field(default_factory=_MC)
+        cache_config: _CC = field(default_factory=_CC)
+        device_config: _DC = field(default_factory=_DC)
+        kv_transfer_config: _KVT = field(default_factory=_KVT)
+
+    cfg = HorizonKVConnectorConfig.from_vllm_config(_VC())
+    assert cfg.use_o_direct is True
+    assert cfg.async_save is True
+    assert cfg.load_workers == 2
+
+    toks = [60000 + i for i in range(T)]
+    c_src = [torch.randn((T, d_c), dtype=torch.bfloat16) for _ in range(num_layers)]
+    pe_src = [torch.randn((T, d_pe), dtype=torch.bfloat16) for _ in range(num_layers)]
+
+    with HorizonKVConnector(cfg, role=KVConnectorRole.WORKER) as writer:
+        tel = _save_multilayer_prefix(
+            writer,
+            request_id="req-odirect",
+            token_ids=toks,
+            c_per_layer=c_src,
+            pe_per_layer=pe_src,
+            chunk_size=128,
+        )
+        assert tel["sessions_saved"] == 1
+        assert tel["host_bytes"] == 0
+
+    names = _layer_names(num_layers)
+    num_blocks = T // block_size
+    dst = {lname: torch.zeros((num_blocks, block_size, d_c + d_pe), dtype=torch.bfloat16) for lname in names}
+    with HorizonKVConnector(cfg, role=KVConnectorRole.WORKER) as reader:
+        matched, _ = reader.get_num_new_matched_tokens("req-odirect-load", toks + [999], 0)
+        assert matched == T
+        reader.update_state_after_alloc("req-odirect-load", list(range(num_blocks)), matched)
+        reader.bind_connector_metadata(reader.build_connector_meta())
+        reader.start_load_kv(forward_context={"kv_caches": dst})
+        for li, lname in enumerate(names):
+            _, _, _, stats = reader.wait_for_layer_load(lname)
+            assert stats["tokens_restored"] == T
+            got = dst[lname].reshape(T, d_c + d_pe)
+            assert torch.equal(got[:16, :d_c], c_src[li][:16])
+            assert torch.equal(got[-64:, :d_c], c_src[li][-64:])
+            cos = float(
+                F.cosine_similarity(
+                    got.float().reshape(1, -1),
+                    torch.cat([c_src[li], pe_src[li]], dim=-1).float().reshape(1, -1),
+                ).item()
+            )
+            assert cos > 0.999
+        reader.clear_connector_metadata()
+
+
+@pytest.mark.parametrize("device_str", ["cpu", "cuda"])
+def test_vllm_async_load_and_async_save_bitwise_parity(tmp_path: Path, device_str: str) -> None:
+    """`async_load=True` layer-by-layer pipelining and `async_save=True` multi-chunk background
+    saves must be bitwise-identical to the synchronous baseline on both CPU and CUDA."""
+    if device_str == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+
+    torch.manual_seed(8080)
+    dev = torch.device(device_str)
+    d_c, d_pe, num_layers, T, block_size = 64, 16, 4, 512, 16
+    num_blocks = T // block_size
+    total_blocks = num_blocks + 8
+    names = _layer_names(num_layers)
+    toks = [70000 + i for i in range(T)]
+    perm = torch.randperm(total_blocks).tolist()
+    alloc_blocks = perm[:num_blocks]
+    free_blocks = perm[num_blocks:]
+
+    c_src = [torch.randn((T, d_c), device=dev, dtype=torch.bfloat16) for _ in range(num_layers)]
+    pe_src = [torch.randn((T, d_pe), device=dev, dtype=torch.bfloat16) for _ in range(num_layers)]
+
+    # Reference synchronous save + synchronous load
+    sync_dir = tmp_path / f"sync_{device_str}"
+    sync_cfg = HorizonKVConnectorConfig(
+        nvme_dir=sync_dir,
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        num_layers=num_layers,
+        box_block_size=16,
+        vllm_block_size=block_size,
+        sink=16,
+        hot_window=64,
+        device=device_str,
+        dtype=torch.bfloat16,
+        async_load=False,
+        async_save=False,
+        load_workers=1,
+    )
+    with HorizonKVConnector(sync_cfg, role=KVConnectorRole.WORKER) as w_sync:
+        _save_multilayer_prefix(
+            w_sync,
+            request_id="req-sync",
+            token_ids=toks,
+            c_per_layer=c_src,
+            pe_per_layer=pe_src,
+            chunk_size=128,
+        )
+
+    dst_sync = {
+        lname: torch.zeros((total_blocks, block_size, d_c + d_pe), device=dev, dtype=torch.bfloat16)
+        for lname in names
+    }
+    # Pre-populate first 64 tokens (4 blocks) to verify partial prefix preservation
+    computed_prefix = 64
+    for li, lname in enumerate(names):
+        prefix_kv = torch.cat([c_src[li][:computed_prefix], pe_src[li][:computed_prefix]], dim=-1)
+        dst_sync[lname][alloc_blocks[: computed_prefix // block_size]] = prefix_kv.reshape(
+            computed_prefix // block_size, block_size, d_c + d_pe
+        )
+    dst_async = {lname: t.clone() for lname, t in dst_sync.items()}
+
+    with HorizonKVConnector(sync_cfg, role=KVConnectorRole.WORKER) as r_sync:
+        m, _ = r_sync.get_num_new_matched_tokens("req-load-sync", toks + [999], computed_prefix)
+        assert m == T - computed_prefix
+        r_sync.update_state_after_alloc("req-load-sync", alloc_blocks, m)
+        r_sync.bind_connector_metadata(r_sync.build_connector_meta())
+        r_sync.start_load_kv(forward_context={"kv_caches": dst_sync})
+        for lname in names:
+            _, _, _, st = r_sync.wait_for_layer_load(lname)
+            assert st["tokens_restored"] == T - computed_prefix
+        r_sync.clear_connector_metadata()
+
+    # Candidate async save + async load (4 workers + CUDA pinned double-buffered streams)
+    async_dir = tmp_path / f"async_{device_str}"
+    async_cfg = HorizonKVConnectorConfig(
+        nvme_dir=async_dir,
+        kv_lora_rank=d_c,
+        qk_rope_head_dim=d_pe,
+        num_layers=num_layers,
+        box_block_size=16,
+        vllm_block_size=block_size,
+        sink=16,
+        hot_window=64,
+        device=device_str,
+        dtype=torch.bfloat16,
+        async_load=True,
+        async_save=True,
+        load_workers=4,
+    )
+    with HorizonKVConnector(async_cfg, role=KVConnectorRole.WORKER) as w_async:
+        tel = _save_multilayer_prefix(
+            w_async,
+            request_id="req-async",
+            token_ids=toks,
+            c_per_layer=c_src,
+            pe_per_layer=pe_src,
+            chunk_size=128,
+        )
+        assert tel["sessions_saved"] == 1
+
+    with HorizonKVConnector(async_cfg, role=KVConnectorRole.WORKER) as r_async:
+        m, load_async = r_async.get_num_new_matched_tokens("req-load-async", toks + [999], computed_prefix)
+        assert m == T - computed_prefix
+        assert load_async is False
+        r_async.update_state_after_alloc("req-load-async", alloc_blocks, m)
+        r_async.bind_connector_metadata(r_async.build_connector_meta())
+        r_async.start_load_kv(forward_context={"kv_caches": dst_async})
+        for lname in names:
+            _, _, _, st = r_async.wait_for_layer_load(lname)
+            assert st["tokens_restored"] == T - computed_prefix
+            assert st["blocks_scattered"] == (T - computed_prefix) // block_size
+        r_async.clear_connector_metadata()
+
+    if device_str == "cuda":
+        torch.cuda.synchronize()
+    for lname in names:
+        assert torch.equal(dst_async[lname], dst_sync[lname]), f"Bit mismatch on {lname} ({device_str})"
+        assert float(dst_async[lname][free_blocks].abs().max().item()) == 0.0
