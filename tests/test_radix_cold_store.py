@@ -669,3 +669,50 @@ def test_radix_o_direct_and_encrypted_concurrent_roundtrip(tmp_path: Path) -> No
         recs = reopened.get_nodes(keys, max_workers=4)
         assert [r.kv_bytes for r in recs] == [p[1] for p in pages]
         assert recs[0].recurrent_bytes == b"rec0"
+
+
+@pytest.mark.parametrize("chain", [False, True])
+def test_radix_wait_writes_reraises_already_finished_error(tmp_path: Path, chain: bool) -> None:
+    import time
+
+    fp = compute_model_fingerprint({"arch": "qwen4_moe", "case": "async_err"})
+    schema = {"num_layers": 4, "d_head": 128}
+    with RadixColdStore(tmp_path / "async_err", page_tokens=4, model_fingerprint=fp, layer_schema=schema) as store:
+        missing_parent = b"\x01" * 32
+        if chain:
+            wf = store.put_chain_async(missing_parent, [([1, 2, 3, 4], b"kv")])
+        else:
+            wf = store.put_node_async(missing_parent, [1, 2, 3, 4], b"kv")
+        assert isinstance(wf.exception(timeout=5.0), KeyError)
+        deadline = time.monotonic() + 5.0
+        while store._async_futs and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert not store._async_futs
+
+        with pytest.raises(KeyError):
+            store.wait_writes()
+        store.wait_writes()  # Reported once
+
+
+@pytest.mark.parametrize("chain", [False, True])
+def test_radix_evict_lru_keeps_parent_of_queued_write(tmp_path: Path, chain: bool) -> None:
+    import threading
+
+    fp = compute_model_fingerprint({"arch": "qwen4_moe", "case": "async_parent"})
+    schema = {"num_layers": 4, "d_head": 128}
+    with RadixColdStore(tmp_path / "async_parent", page_tokens=4, model_fingerprint=fp, layer_schema=schema) as store:
+        parent = store.put_node(store.root_key, [1, 2, 3, 4], b"parent")
+        release = threading.Event()
+        store._get_write_pool().submit(release.wait, 10.0)  # Keep the writer busy
+        try:
+            if chain:
+                wf = store.put_chain_async(parent, [([5, 6, 7, 8], b"child")])
+            else:
+                wf = store.put_node_async(parent, [5, 6, 7, 8], b"child")
+            assert store.evict_lru(max_disk_bytes=0) == []
+        finally:
+            release.set()
+        child = wf.result(timeout=5.0)
+        store.wait_writes()
+        assert store.get_node(child[0] if chain else child).kv_bytes == b"child"
+        assert store.evict_lru(max_disk_bytes=0) == [child[0] if chain else child, parent]

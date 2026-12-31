@@ -717,6 +717,7 @@ class RadixColdStore:
         self._inflight_writes: dict[str, _InflightWrite] = {}
         self._async_keys: dict[str, list[concurrent.futures.Future[Any]]] = {}
         self._async_futs: list[concurrent.futures.Future[Any]] = []
+        self._async_error: Optional[BaseException] = None
         self._read_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._write_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self._accepting_async = True
@@ -1387,9 +1388,13 @@ class RadixColdStore:
     def _register_async_future(
         self,
         keys: Sequence[str],
+        parent_key: str,
         out_fut: concurrent.futures.Future[Any],
     ) -> None:
         with self._lock:
+            # Hold the parent until the queued write lands so evict_lru() cannot orphan it.
+            if parent_key != self.root_key:
+                self._direct_pins[parent_key] = self._direct_pins.get(parent_key, 0) + 1
             self._async_futs.append(out_fut)
             for k in keys:
                 self._async_keys.setdefault(k, []).append(out_fut)
@@ -1397,9 +1402,12 @@ class RadixColdStore:
     def _retire_async_future(
         self,
         keys: Sequence[str],
+        parent_key: str,
         out_fut: concurrent.futures.Future[Any],
     ) -> None:
         with self._lock:
+            if parent_key != self.root_key:
+                self._unpin_node(parent_key)
             try:
                 self._async_futs.remove(out_fut)
             except ValueError:
@@ -1413,6 +1421,11 @@ class RadixColdStore:
                         pass
                     if not lst:
                         self._async_keys.pop(k, None)
+
+    def _record_async_error(self, exc: BaseException) -> None:
+        with self._lock:
+            if self._async_error is None:
+                self._async_error = exc
 
     def put_node_async(
         self,
@@ -1440,7 +1453,7 @@ class RadixColdStore:
 
         pool = self._get_write_pool()
         out_fut: concurrent.futures.Future[str] = concurrent.futures.Future()
-        self._register_async_future((nk_hex,), out_fut)
+        self._register_async_future((nk_hex,), pk32.hex(), out_fut)
 
         def _work() -> None:
             try:
@@ -1454,15 +1467,16 @@ class RadixColdStore:
                 if not out_fut.done():
                     out_fut.set_result(res)
             except BaseException as exc:
+                self._record_async_error(exc)
                 if not out_fut.done():
                     out_fut.set_exception(exc)
             finally:
-                self._retire_async_future((nk_hex,), out_fut)
+                self._retire_async_future((nk_hex,), pk32.hex(), out_fut)
 
         try:
             pool.submit(_work)
         except BaseException:
-            self._retire_async_future((nk_hex,), out_fut)
+            self._retire_async_future((nk_hex,), pk32.hex(), out_fut)
             raise
         return out_fut
 
@@ -1507,7 +1521,7 @@ class RadixColdStore:
 
         pool = self._get_write_pool()
         out_fut: concurrent.futures.Future[list[str]] = concurrent.futures.Future()
-        self._register_async_future(keys, out_fut)
+        self._register_async_future(keys, pk32.hex(), out_fut)
 
         def _work() -> None:
             try:
@@ -1515,27 +1529,32 @@ class RadixColdStore:
                 if not out_fut.done():
                     out_fut.set_result(res)
             except BaseException as exc:
+                self._record_async_error(exc)
                 if not out_fut.done():
                     out_fut.set_exception(exc)
             finally:
-                self._retire_async_future(keys, out_fut)
+                self._retire_async_future(keys, pk32.hex(), out_fut)
 
         try:
             pool.submit(_work)
         except BaseException:
-            self._retire_async_future(keys, out_fut)
+            self._retire_async_future(keys, pk32.hex(), out_fut)
             raise
         return out_fut
 
     def wait_writes(self) -> None:
-        """Wait for all queued background writes to finish, re-raising any write error."""
+        """Wait for all queued background writes to finish, re-raising any write error.
+
+        Raises the first error since the previous call, including from writes that
+        had already finished.
+        """
         with self._lock:
             futs = list(self._async_futs)
-        if not futs:
-            return
         concurrent.futures.wait(futs)
-        for fut in futs:
-            fut.result()
+        with self._lock:
+            error, self._async_error = self._async_error, None
+        if error is not None:
+            raise error
 
     def _read_node_locked(self, nk_hex: str) -> RadixNodeRecord:
         npath = self._node_path(nk_hex)
