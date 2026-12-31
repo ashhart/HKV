@@ -261,6 +261,8 @@ try:
         flash_decode_int8_cuda,
         flash_decode_int8_reference,
         has_native_flash_decode_ext,
+        select_wavefit_batch_splits,
+        select_wavefit_split_k,
     )
     from horizonkv.torch_mla import (
         TorchHorizonMLAAttention,
@@ -283,6 +285,8 @@ try:
         "flash_decode_int8_cuda",
         "flash_decode_int8_reference",
         "has_native_flash_decode_ext",
+        "select_wavefit_batch_splits",
+        "select_wavefit_split_k",
     ])
 except ImportError:
     _HAS_TORCH_MLA = False

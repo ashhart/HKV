@@ -13,6 +13,8 @@ from horizonkv.flash_decode_cuda import (  # noqa: E402
     SUPPORTED_NATIVE_HEAD_DIMS,
     flash_decode_int8_cuda,
     has_native_flash_decode_ext,
+    select_wavefit_batch_splits,
+    select_wavefit_split_k,
 )
 
 # The native HIP/CUDA extension needs a full toolchain (Ninja + a host C++ compiler +
@@ -346,3 +348,109 @@ def test_flash_decode_int8_gpu_direct_bindings_and_flat_residual_shapes() -> Non
             res_log_z=rlz,
         ).cpu()
         torch.testing.assert_close(out_empty_cpu_kv, rv, rtol=1e-5, atol=1e-6)
+
+
+def test_wavefit_select_split_k_scaling_bounds_and_validation() -> None:
+    """Verify WaveFit single-sequence split_k selector across short/long contexts and invalid args."""
+    # Tiny active contexts (<= 1 split granularity page) always pick split_k == 1
+    for n_act in (0, 1, 8):
+        assert select_wavefit_split_k(n_act, 32, 8, sm_count=32) == 1
+    # Moderate active context (n_active=64) still splits to saturate warps
+    assert select_wavefit_split_k(64, 32, 8, sm_count=32) >= 4
+
+    # Long active context under GQA reuse (grid X = n_kv_heads = 4) scales up past legacy split_k=8
+    sk_long = select_wavefit_split_k(32768, 32, 4, head_dim=128, sm_count=32)
+    assert 16 <= sk_long <= 64
+    assert sk_long == select_wavefit_split_k(32768, 32, 4, head_dim=128, sm_count=32)
+
+    # Higher SM count never reduces optimal splits on long contexts
+    sk_big_gpu = select_wavefit_split_k(65536, 32, 4, head_dim=128, sm_count=132, max_split_k=64)
+    assert sk_big_gpu >= sk_long
+    assert 1 <= sk_big_gpu <= 64
+
+    # Respects max_split_k and n_active caps
+    assert select_wavefit_split_k(32768, 32, 4, sm_count=132, max_split_k=12) <= 12
+    assert select_wavefit_split_k(5, 32, 8, sm_count=32, page_size=1) <= 5
+
+    # Validation checks
+    with pytest.raises(ValueError, match="n_active"):
+        select_wavefit_split_k(-1, 32, 8, sm_count=32)
+    with pytest.raises(ValueError, match="positive multiple"):
+        select_wavefit_split_k(1024, 30, 8, sm_count=32)
+    with pytest.raises(ValueError, match="max_split_k"):
+        select_wavefit_split_k(1024, 32, 8, sm_count=32, max_split_k=0)
+    with pytest.raises(ValueError, match="split_k"):
+        q = torch.randn((8, 64))
+        kq = torch.zeros((4, 2, 64), dtype=torch.int8)
+        sc = torch.ones((4, 2))
+        flash_decode_int8_cuda(q, kq, kq, sc, sc, split_k=0)
+
+
+def test_wavefit_batch_splits_proportional_and_edge_cases() -> None:
+    """Verify WaveFit batch split selector allocates more splits to long stragglers."""
+    assert select_wavefit_batch_splits([], 8, sm_count=32) == []
+    assert select_wavefit_batch_splits([0, 64, 128], 8, sm_count=32) == [1, 1, 1]
+
+    # Skewed mixed-length batch: long straggler receives strictly more splits than short sequences
+    skewed = [128, 256, 512, 1024, 16384]
+    splits = select_wavefit_batch_splits(skewed, 8, sm_count=32, page_size=128, max_split_k=64)
+    assert len(splits) == len(skewed)
+    assert all(1 <= s <= 64 for s in splits)
+    assert splits[-1] > splits[0]
+    assert splits[-1] >= 8
+
+    # Uniform batch receives identical splits across sequences
+    uniform = select_wavefit_batch_splits([4096, 4096, 4096, 4096], 8, sm_count=32)
+    assert len(set(uniform)) == 1 and uniform[0] >= 1
+
+    # Huge batch exceeding max wave budget (k_min > 32) stays valid without crashing
+    huge = select_wavefit_batch_splits([512] * 600, 8, sm_count=32)
+    assert len(huge) == 600 and all(s >= 1 for s in huge)
+
+    with pytest.raises(ValueError, match="seq_lens"):
+        select_wavefit_batch_splits([128, -5], 8, sm_count=32)
+
+
+def test_flash_decode_int8_cpu_wavefit_auto_split_k() -> None:
+    """Verify split_k=None auto-selection runs cleanly on CPU fallback."""
+    g = torch.Generator().manual_seed(2026)
+    q = torch.randn((16, 128), generator=g)
+    kq, ksc = _quantize_int8(torch.randn((257, 4, 128), generator=g))
+    vq, vsc = _quantize_int8(torch.randn((257, 4, 128), generator=g))
+    ref = _fp64_reference(q, kq, vq, ksc, vsc)
+    out = flash_decode_int8_cuda(q, kq, vq, ksc, vsc, split_k=None)
+    torch.testing.assert_close(out.to(torch.float64), ref, rtol=1e-4, atol=1e-5)
+
+
+@_skip_native
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA/ROCm GPU available")
+@pytest.mark.parametrize(
+    "n_q,n_kv,n_active,head_dim",
+    [
+        (32, 8, 64, 128),
+        (32, 8, 1024, 128),
+        (32, 4, 8192, 128),
+        (16, 2, 4097, 256),
+        (8, 2, 0, 64),
+    ],
+)
+def test_flash_decode_int8_gpu_native_wavefit_auto_split_k(
+    n_q: int, n_kv: int, n_active: int, head_dim: int
+) -> None:
+    """Verify native HIP/CUDA kernel parity under WaveFit auto split_k=None."""
+    assert has_native_flash_decode_ext()
+    g = torch.Generator().manual_seed(3030 + n_active + head_dim)
+    q = torch.randn((n_q, head_dim), generator=g)
+    if n_active > 0:
+        kq, ksc = _quantize_int8(torch.randn((n_active, n_kv, head_dim), generator=g))
+        vq, vsc = _quantize_int8(torch.randn((n_active, n_kv, head_dim), generator=g))
+    else:
+        kq = torch.empty((0, n_kv, head_dim), dtype=torch.int8)
+        vq = torch.empty((0, n_kv, head_dim), dtype=torch.int8)
+        ksc = torch.empty((0, n_kv), dtype=torch.float32)
+        vsc = torch.empty((0, n_kv), dtype=torch.float32)
+    ref = _fp64_reference(q, kq, vq, ksc, vsc)
+    out = flash_decode_int8_cuda(
+        q.cuda(), kq.cuda(), vq.cuda(), ksc.cuda(), vsc.cuda(), split_k=None
+    ).cpu()
+    torch.testing.assert_close(out.to(torch.float64), ref, rtol=1e-3, atol=1e-4)
