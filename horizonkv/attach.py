@@ -200,7 +200,9 @@ def attach(
     hot_window: int = 512,
     l2_slots: int = 256,
     l4_frac: float = 0.50,
-    refresh_interval: int = 16,
+    refresh_interval: Optional[int] = None,
+    top_tokens: Optional[int] = None,
+    box_top_blocks: Optional[int] = None,
     head_profiles: Optional[Union[str, Path]] = None,
     sector_align: bool = False,
     encrypt_l4: bool = False,
@@ -269,6 +271,7 @@ def attach(
 
         _ensure_qwen4_cache_compat()
         patched = patch_qwen4_with_horizonkv(model)
+        eff_ri = 16 if refresh_interval is None else int(refresh_interval)
 
         def _make_qwen4_cache() -> list[Any]:
             m = model_ref()
@@ -278,7 +281,7 @@ def attach(
                 m,
                 disk_dir=_session_nvme_dir(base_nvme),
                 hot_window=hot_window,
-                refresh_interval=refresh_interval,
+                refresh_interval=eff_ri,
                 encrypt_l4=eff_encrypt,
                 encryption_key=norm_key,
                 exact_select=bool(exact_select),
@@ -291,7 +294,7 @@ def attach(
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
             "value_residual": bool(value_residual),
             "hot_window": int(hot_window),
-            "refresh_interval": int(refresh_interval),
+            "refresh_interval": eff_ri,
             "encrypt_l4": eff_encrypt,
             "exact_select": bool(exact_select),
         }
@@ -299,6 +302,7 @@ def attach(
 
     if family == "mla":
         patched = patch_mla_with_horizonkv(model)
+        eff_ri = 16 if refresh_interval is None else int(refresh_interval)
 
         def _make_mla_cache() -> list[HorizonMLACache]:
             m = model_ref()
@@ -308,7 +312,7 @@ def attach(
                 m,
                 disk_dir=_session_nvme_dir(base_nvme),
                 hot_window=hot_window,
-                refresh_interval=refresh_interval,
+                refresh_interval=eff_ri,
                 encrypt_l4=eff_encrypt,
                 encryption_key=norm_key,
                 value_residual=bool(value_residual),
@@ -323,13 +327,14 @@ def attach(
             "value_residual": bool(value_residual),
             "cold_quant": str(cold_quant),
             "hot_window": int(hot_window),
-            "refresh_interval": int(refresh_interval),
+            "refresh_interval": eff_ri,
             "encrypt_l4": eff_encrypt,
         }
         return model
 
     if family == "delta_softmax":
         patched = patch_delta_softmax_with_horizonkv(model)
+        eff_ri = 16 if refresh_interval is None else int(refresh_interval)
 
         def _make_delta_softmax_cache() -> list[Any]:
             m = model_ref()
@@ -339,7 +344,7 @@ def attach(
                 m,
                 nvme_dir=base_nvme,
                 max_pages=max_pages,
-                refresh_interval=refresh_interval,
+                refresh_interval=eff_ri,
                 sector_align=bool(sector_align),
                 encrypt_l4=eff_encrypt,
                 encryption_key=norm_key,
@@ -352,7 +357,7 @@ def attach(
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
             "value_residual": bool(value_residual),
             "max_pages": int(max_pages) if max_pages is not None else None,
-            "refresh_interval": int(refresh_interval),
+            "refresh_interval": eff_ri,
             "sector_align": bool(sector_align),
             "encrypt_l4": eff_encrypt,
         }
@@ -391,7 +396,27 @@ def attach(
             )
 
         n_full = len(full_layer_indices)
+        n_q0 = layer_specs[full_layer_indices[0]][0] if n_full > 0 else 1
         n_kv0 = layer_specs[full_layer_indices[0]][1] if n_full > 0 else 1
+        n_rep0 = max(1, n_q0 // max(1, n_kv0))
+        # High-GQA models (e.g. Muse Glimmer 32Q:2KV -> n_rep=16) starve to k_pq=2 under
+        # default top_tokens=256 (256 // (n_rep * 6)). Scale defaults only when n_rep > 8
+        # so standard GQA models (n_rep <= 8) retain exact historical defaults (256 / 48 / 16).
+        eff_gqa_ri = (
+            int(refresh_interval)
+            if refresh_interval is not None
+            else (4 if n_rep0 > 8 else 16)
+        )
+        eff_gqa_top_tokens = (
+            int(top_tokens)
+            if top_tokens is not None
+            else (max(256, 16 * n_rep0 * 6) if n_rep0 > 8 else 256)
+        )
+        eff_gqa_box_blocks = (
+            int(box_top_blocks)
+            if box_top_blocks is not None
+            else (128 if n_rep0 > 8 else 48)
+        )
 
         # Build per-(full_layer, kv_group) L2 capacities and L4 enablement mask
         k_ep_grid: list[list[int]]
@@ -455,6 +480,22 @@ def attach(
                     row_ep = k_ep_grid[fidx] if len(k_ep_grid[fidx]) == n_kv else [int(l2_slots)] * n_kv
                     row_l4 = l4_grid[fidx] if len(l4_grid[fidx]) == n_kv else [l4_frac > 0.0] * n_kv
                     layer_enc = bool(eff_encrypt and any(row_l4))
+                    n_rep_l = max(1, n_q // max(1, n_kv))
+                    layer_top_tokens = (
+                        int(top_tokens)
+                        if top_tokens is not None
+                        else (max(256, 16 * n_rep_l * 6) if n_rep_l > 8 else 256)
+                    )
+                    layer_box_blocks = (
+                        int(box_top_blocks)
+                        if box_top_blocks is not None
+                        else (128 if n_rep_l > 8 else 48)
+                    )
+                    layer_ri = (
+                        int(refresh_interval)
+                        if refresh_interval is not None
+                        else (4 if n_rep_l > 8 else 16)
+                    )
                     hc = HorizonGQACache(
                         n_q=n_q,
                         n_kv=n_kv,
@@ -464,7 +505,9 @@ def attach(
                         k_ep=row_ep,
                         l4_mask=row_l4,
                         disk_dir=sess_dir,
-                        refresh_interval=refresh_interval,
+                        refresh_interval=layer_ri,
+                        top_tokens=layer_top_tokens,
+                        box_top_blocks=layer_box_blocks,
                         sector_align=bool(sector_align),
                         inv_freq=inv_freq,
                         encrypt_l4=layer_enc,
@@ -488,9 +531,15 @@ def attach(
             and getattr(layers[li].self_attn, "_is_gated_q_proj", False)
             for li in full_layer_indices
         )
+        has_muse_glimmer = any(
+            isinstance(getattr(layers[li], "self_attn", None), HorizonGQAAttention)
+            and getattr(layers[li].self_attn, "_is_muse_glimmer", False)
+            for li in full_layer_indices
+        )
         model._horizonkv_info = {
             "family": "gqa",
             "gated_q_proj": has_gated,
+            "muse_glimmer": has_muse_glimmer,
             "patched_layers": patched,
             "nvme_dir": str(base_nvme) if base_nvme is not None else None,
             "value_residual": bool(value_residual),
@@ -498,7 +547,9 @@ def attach(
             "hot_window": int(hot_window),
             "l2_slots": int(l2_slots),
             "l4_frac": float(l4_frac),
-            "refresh_interval": int(refresh_interval),
+            "refresh_interval": eff_gqa_ri,
+            "top_tokens": eff_gqa_top_tokens,
+            "box_top_blocks": eff_gqa_box_blocks,
             "sector_align": bool(sector_align),
             "encrypt_l4": eff_encrypt,
         }
