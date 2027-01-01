@@ -106,6 +106,26 @@ def test_muse_glimmer_native_attach_prefill_decode_and_session_parity(tmp_path: 
         horizonkv.close_cache(reloaded)
 
 
+def test_unknown_gated_attention_with_glimmer_shapes_is_rejected() -> None:
+    nn = pytest.importorskip("mlx.nn")
+    from horizonkv.gqa_cache import is_supported_gqa_attention
+
+    # Same projection shapes as Glimmer, but this model uses learned Q/K norms.
+    attn = nn.Module()
+    attn.layer_type = "full_attention"
+    attn.n_heads, attn.n_kv_heads, attn.head_dim = 4, 2, 32
+    attn.eps, attn.qk_scale_factor = 1e-5, 3.87
+    attn.q_proj = nn.Linear(128, 128)
+    attn.k_proj = nn.Linear(128, 64)
+    attn.v_proj = nn.Linear(128, 64)
+    attn.o_proj = nn.Linear(128, 128)
+    attn.gate_proj = nn.Linear(128, 128)
+    attn.q_norm = nn.RMSNorm(32)
+    attn.k_norm = nn.RMSNorm(32)
+
+    assert not is_supported_gqa_attention(attn)
+
+
 def test_high_gqa_auto_scales_l4_retrieval_defaults(tmp_path: Path) -> None:
     mx, Model, ModelArgs = _require_muse_glimmer()
 

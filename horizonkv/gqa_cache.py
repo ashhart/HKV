@@ -888,8 +888,7 @@ def is_muse_glimmer_gqa_attention(attn: Any) -> bool:
     orig = attn._orig if isinstance(attn, HorizonGQAAttention) else attn
     if hasattr(orig, "indexer") or hasattr(orig, "kv_a_proj_with_mqa"):
         return False
-    mod_name = getattr(type(orig), "__module__", "")
-    has_glimmer_attrs = (
+    if not (
         hasattr(orig, "gate_proj")
         and hasattr(orig, "qk_scale_factor")
         and hasattr(orig, "eps")
@@ -897,8 +896,14 @@ def is_muse_glimmer_gqa_attention(attn: Any) -> bool:
         and hasattr(orig, "k_proj")
         and hasattr(orig, "v_proj")
         and hasattr(orig, "o_proj")
-    )
-    if not (has_glimmer_attrs and ("muse_glimmer" in mod_name or hasattr(orig, "layer_type"))):
+    ):
+        return False
+    # Matching projections and layer_type do not establish the norm or gate semantics.
+    try:
+        from mlx_lm.models.muse_glimmer import Attention
+    except ImportError:  # Older mlx-lm versions have no Muse Glimmer backend.
+        return False
+    if type(orig) is not Attention:
         return False
     try:
         n_q, n_kv, d_h = infer_gqa_dims(orig)
