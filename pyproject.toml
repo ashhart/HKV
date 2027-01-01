@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "horizonkv"
-version = "0.9.0"
+version = "0.9.1"
 description = "Adaptive tiered KV cache offloading, Zero-Drop Moment-Residual FlashDecode, mean-centered WHT 2/3/4-bit cold KV, and AEAD NVMe persistence for frozen Transformers, MoEs, and MLAs."
 readme = "README.md"
 license = "MIT"
