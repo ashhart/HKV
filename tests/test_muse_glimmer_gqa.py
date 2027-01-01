@@ -15,11 +15,13 @@ def _require_muse_glimmer():
     return mlx_core, muse_mod.Model, muse_mod.ModelArgs
 
 
-def _make_tiny_glimmer(Model, ModelArgs, *, n_q: int = 4, n_kv: int = 2, model_type: str = "muse_glimmer"):
+def _make_tiny_glimmer(
+    Model, ModelArgs, *, n_q: int = 4, n_kv: int = 2, n_layers: int = 4, model_type: str = "muse_glimmer"
+):
     args = ModelArgs(
         model_type=model_type,
         hidden_size=128,
-        num_hidden_layers=4,
+        num_hidden_layers=n_layers,
         intermediate_size=256,
         num_attention_heads=n_q,
         num_key_value_heads=n_kv,
@@ -151,5 +153,41 @@ def test_high_gqa_auto_scales_l4_retrieval_defaults(tmp_path: Path) -> None:
         assert hc.cfg.l4_cfg.top_tokens == 1536
         assert hc.cfg.l4_cfg.box_top_blocks == 128
         assert hc.cfg.l4_cfg.refresh_interval == 4
+    finally:
+        horizonkv.close_cache(caches)
+
+
+@pytest.mark.parametrize(
+    "options, expected_summary, enabled_layers",
+    [
+        ({}, (1536, 128, 4), {7}),
+        ({"l4_frac": 0.0}, (None, None, None), set()),
+        ({"l4_frac": 1.0}, (None, None, None), {3, 7}),
+        ({"l4_frac": 1.0, "box_top_blocks": 64, "refresh_interval": 0}, (None, 64, 1), {3, 7}),
+    ],
+)
+def test_mixed_gqa_retrieval_metadata_matches_caches(options, expected_summary, enabled_layers) -> None:
+    _, Model, ModelArgs = _require_muse_glimmer()
+    import horizonkv
+
+    # Full layers 3 and 7 share two KV heads but have 16 and 32 query heads.
+    model = _make_tiny_glimmer(Model, ModelArgs, n_q=16, n_layers=8)
+    model.layers[7].self_attn = _make_tiny_glimmer(Model, ModelArgs, n_q=32).layers[3].self_attn
+    horizonkv.attach(model, **options)
+    info = model._horizonkv_info
+    keys = ("top_tokens", "box_top_blocks", "refresh_interval")
+    assert tuple(info[key] for key in keys) == expected_summary
+
+    caches = model.make_cache()
+    try:
+        per_layer = info["retrieval_by_layer"]
+        assert set(per_layer) == {3, 7}
+        assert {li for li, row in per_layer.items() if row["enabled"]} == enabled_layers
+        assert per_layer[3]["top_tokens"] == 256
+        assert per_layer[7]["top_tokens"] == 1536
+        for li in (3, 7):
+            cfg = caches[li].cfg.l4_cfg
+            assert per_layer[li]["enabled"] == cfg.enabled
+            assert tuple(per_layer[li][key] for key in keys) == tuple(getattr(cfg, key) for key in keys)
     finally:
         horizonkv.close_cache(caches)
