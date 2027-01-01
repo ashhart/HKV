@@ -625,13 +625,20 @@ def infer_gqa_dims(attn: nn.Module) -> tuple[int, int, int]:
 
 
 class HorizonGQAAttention(nn.Module):
-    """Zero-weight-copy HorizonKV wrapper around standard GQA AND Qwen3.5/Qwen3-Next gated-query GQA."""
+    """Zero-weight-copy HorizonKV wrapper around standard GQA, Qwen3.5/Qwen3-Next, and Muse Glimmer GQA."""
 
     def __init__(self, orig_attn: nn.Module):
         super().__init__()
         self._orig = orig_attn
         self.n_heads, self.n_kv_heads, self.head_dim = infer_gqa_dims(orig_attn)
         self._is_gated_q_proj: bool = is_qwen3_5_gated_gqa_attention(orig_attn)
+        self._is_muse_glimmer: bool = is_muse_glimmer_gqa_attention(orig_attn)
+        if hasattr(orig_attn, "layer_type"):
+            self.layer_type = orig_attn.layer_type
+        if hasattr(orig_attn, "is_sliding"):
+            self.is_sliding = orig_attn.is_sliding
+        if hasattr(orig_attn, "use_rope"):
+            self.use_rope = orig_attn.use_rope
 
     def __call__(
         self,
@@ -670,7 +677,14 @@ class HorizonGQAAttention(nn.Module):
         k_norm = getattr(attn, "k_norm", None) if use_qk_norm else None
 
         gate: Optional[mx.array] = None
-        if self._is_gated_q_proj:
+        if self._is_muse_glimmer:
+            q_4d = attn.q_proj(x).reshape(B, L, n_q, d_h)
+            k_4d = attn.k_proj(x).reshape(B, L, n_kv, d_h)
+            v = attn.v_proj(x).reshape(B, L, n_kv, d_h)
+            q = mx.fast.rms_norm(q_4d, None, attn.eps) * attn.qk_scale_factor
+            k = mx.fast.rms_norm(k_4d, None, attn.eps)
+            gate = attn.gate_proj(x)
+        elif self._is_gated_q_proj:
             q_proj_out = attn.q_proj(x)
             q_raw_4d, gate = mx.split(q_proj_out.reshape(B, L, n_q, 2 * d_h), 2, axis=-1)
             gate = gate.reshape(B, L, n_q * d_h)
@@ -865,9 +879,64 @@ def is_qwen3_5_gated_gqa_attention(attn: Any) -> bool:
     return True
 
 
+def is_muse_glimmer_gqa_attention(attn: Any) -> bool:
+    """Explicitly recognize verified Meta Muse Glimmer (`muse_glimmer`) full-attention layers.
+
+    Muse Glimmer combines inline scaleless QK-norm (`mx.fast.rms_norm(..., None, eps)`),
+    query scaling (`qk_scale_factor`), and a separate sigmoid output gate (`gate_proj`).
+    """
+    orig = attn._orig if isinstance(attn, HorizonGQAAttention) else attn
+    if hasattr(orig, "indexer") or hasattr(orig, "kv_a_proj_with_mqa"):
+        return False
+    if not (
+        hasattr(orig, "gate_proj")
+        and hasattr(orig, "qk_scale_factor")
+        and hasattr(orig, "eps")
+        and hasattr(orig, "q_proj")
+        and hasattr(orig, "k_proj")
+        and hasattr(orig, "v_proj")
+        and hasattr(orig, "o_proj")
+    ):
+        return False
+    # Matching projections and layer_type do not establish the norm or gate semantics.
+    try:
+        from mlx_lm.models.muse_glimmer import Attention
+    except ImportError:  # Older mlx-lm versions have no Muse Glimmer backend.
+        return False
+    if type(orig) is not Attention:
+        return False
+    try:
+        n_q, n_kv, d_h = infer_gqa_dims(orig)
+    except Exception:
+        return False
+    if n_q <= 0 or n_kv <= 0 or d_h <= 0 or (n_q % n_kv != 0):
+        return False
+    w_q = getattr(orig.q_proj, "weight", None)
+    w_k = getattr(orig.k_proj, "weight", None)
+    w_v = getattr(orig.v_proj, "weight", None)
+    w_g = getattr(orig.gate_proj, "weight", None)
+    if w_q is not None and int(w_q.shape[0]) != n_q * d_h:
+        return False
+    if w_k is not None and int(w_k.shape[0]) != n_kv * d_h:
+        return False
+    if w_v is not None and int(w_v.shape[0]) != n_kv * d_h:
+        return False
+    if w_g is not None and int(w_g.shape[0]) != n_q * d_h:
+        return False
+    w_o = getattr(orig.o_proj, "weight", None)
+    if w_o is not None and not hasattr(orig.o_proj, "bits"):
+        if int(w_o.shape[1]) != n_q * d_h:
+            return False
+    return True
+
+
 def is_supported_gqa_attention(attn: Any) -> bool:
-    """Return True for standard GQA OR verified Qwen3.5 / Qwen3-Next gated-query GQA layers."""
-    return is_standard_gqa_attention(attn) or is_qwen3_5_gated_gqa_attention(attn)
+    """Return True for standard GQA, Qwen3.5/Qwen3-Next gated-query GQA, or Muse Glimmer GQA."""
+    return (
+        is_standard_gqa_attention(attn)
+        or is_qwen3_5_gated_gqa_attention(attn)
+        or is_muse_glimmer_gqa_attention(attn)
+    )
 
 
 def extract_layer_inv_freq(attn: nn.Module, head_dim: int) -> Optional[mx.array]:
@@ -922,6 +991,23 @@ def _is_gemma_embedding_scaled(model: Any, inner: Any) -> bool:
     return False
 
 
+def _is_muse_glimmer_embedding_normed(model: Any, inner: Any) -> bool:
+    if getattr(inner, "embed_eps", None) is None:
+        return False
+    for obj in (inner, model):
+        if obj is None:
+            continue
+        if "muse_glimmer" in getattr(type(obj), "__module__", "").lower():
+            return True
+        if "museglimmer" in type(obj).__name__.lower():
+            return True
+        args = getattr(obj, "args", None)
+        mt = getattr(args, "model_type", None) if args is not None else None
+        if isinstance(mt, str) and mt.startswith("muse_glimmer"):
+            return True
+    return False
+
+
 def _clip_residual_fp16(x: mx.array, y: mx.array) -> mx.array:
     if x.dtype != mx.float16:
         return x + y
@@ -960,13 +1046,20 @@ def _make_non_hkv_layer_mask(layer: Any, inner: Any, cache: Any, seq_len: int) -
         getattr(layer, "use_sliding", False)
         or getattr(layer, "is_sliding", False)
         or getattr(layer, "layer_type", None) in ("sliding_attention", "local_attention")
+        or getattr(orig_attn, "use_sliding", False)
+        or getattr(orig_attn, "is_sliding", False)
+        or getattr(orig_attn, "layer_type", None) in ("sliding_attention", "local_attention")
     )
     win_sz: Optional[int] = None
     if is_sliding:
-        for obj in (layer, orig_attn, inner):
+        for obj in (layer, orig_attn, inner, getattr(inner, "args", None)):
             if obj is None:
                 continue
-            w = getattr(obj, "sliding_window", None) or getattr(obj, "window_size", None)
+            w = (
+                getattr(obj, "sliding_window", None)
+                or getattr(obj, "window_size", None)
+                or getattr(obj, "window", None)
+            )
             if w is not None:
                 win_sz = int(w)
                 break
@@ -1157,6 +1250,8 @@ def prefill_gqa_layerwise_l4(
         h_sz = getattr(args_obj, "hidden_size", None) if args_obj is not None else None
         if h_sz is not None:
             h = h * mx.array(float(h_sz) ** 0.5, mx.bfloat16).astype(h.dtype)
+    elif _is_muse_glimmer_embedding_normed(model, inner):
+        h = mx.fast.rms_norm(h, None, inner.embed_eps)
     mx.eval(h)
 
     for li, layer in enumerate(layers):
@@ -1168,6 +1263,7 @@ def prefill_gqa_layerwise_l4(
             attn = raw_attn._orig if isinstance(raw_attn, HorizonGQAAttention) else raw_attn
             n_q, n_kv, d_h = cache.n_q, cache.n_kv, cache.head_dim
             is_gated = is_qwen3_5_gated_gqa_attention(attn)
+            is_muse_glimmer = is_muse_glimmer_gqa_attention(attn)
             has_qkv = hasattr(attn, "qkv_proj")
             rope = getattr(attn, "rope", None)
             use_qk_norm = bool(getattr(attn, "use_qk_norm", True))
@@ -1194,19 +1290,25 @@ def prefill_gqa_layerwise_l4(
                 Lc = c1 - c0
                 hc = h[:, c0:c1, :]
                 x = in_norm(hc) if in_norm is not None else hc
-                if is_gated:
+                if is_muse_glimmer:
+                    kc_4d = attn.k_proj(x).reshape(1, Lc, n_kv, d_h)
+                    kc_raw = mx.fast.rms_norm(kc_4d, None, attn.eps)
+                    vc = attn.v_proj(x).reshape(1, Lc, n_kv, d_h).transpose(0, 2, 1, 3)
+                elif is_gated:
                     kc_flat = attn.k_proj(x)
                     vc = attn.v_proj(x).reshape(1, Lc, n_kv, d_h).transpose(0, 2, 1, 3)
+                    kc_raw = _apply_qk_norm(kc_flat, k_norm, 1, Lc, n_kv, d_h)
                 elif has_qkv:
                     qkv = attn.qkv_proj(x)
                     q_end = n_q * d_h
                     k_end = q_end + n_kv * d_h
                     _, kc_flat, vc_flat = mx.split(qkv, [q_end, k_end], axis=-1)
                     vc = vc_flat.reshape(1, Lc, n_kv, d_h).transpose(0, 2, 1, 3)
+                    kc_raw = _apply_qk_norm(kc_flat, k_norm, 1, Lc, n_kv, d_h)
                 else:
                     kc_flat = attn.k_proj(x)
                     vc = attn.v_proj(x).reshape(1, Lc, n_kv, d_h).transpose(0, 2, 1, 3)
-                kc_raw = _apply_qk_norm(kc_flat, k_norm, 1, Lc, n_kv, d_h)
+                    kc_raw = _apply_qk_norm(kc_flat, k_norm, 1, Lc, n_kv, d_h)
                 kc_t = kc_raw.transpose(0, 2, 1, 3)  # (1, n_kv, Lc, d_h)
                 kc = rope(kc_t, offset=c0) if rope is not None else kc_t
                 mx.eval(kc, vc)
@@ -1365,7 +1467,11 @@ def prefill_gqa_layerwise_l4(
                 x = in_norm(hc) if in_norm is not None else hc
 
                 gate: Optional[mx.array] = None
-                if is_gated:
+                if is_muse_glimmer:
+                    qc_4d = attn.q_proj(x).reshape(1, L_c, n_q, d_h)
+                    qc_raw = mx.fast.rms_norm(qc_4d, None, attn.eps) * attn.qk_scale_factor
+                    gate = attn.gate_proj(x)
+                elif is_gated:
                     q_proj_out = attn.q_proj(x)
                     qc_4d, gate = mx.split(q_proj_out.reshape(1, L_c, n_q, 2 * d_h), 2, axis=-1)
                     gate = gate.reshape(1, L_c, n_q * d_h)
@@ -1466,12 +1572,21 @@ def prefill_gqa_layerwise_l4(
     for obj in (inner, model):
         args_obj = getattr(obj, "args", None) if obj is not None else None
         ls = getattr(args_obj, "logit_scale", None) if args_obj is not None else None
+        if ls is None and args_obj is not None:
+            ls = getattr(args_obj, "output_multiplier", None)
         if ls is not None:
             logit_scale = float(ls)
             break
     if logit_scale is not None and logit_scale != 1.0:
         logits = logits * logit_scale
     final_cap = getattr(model, "final_logit_softcapping", None)
+    if final_cap is None:
+        for obj in (model, inner):
+            args_obj = getattr(obj, "args", None) if obj is not None else None
+            fc = getattr(args_obj, "final_logit_softcapping", None) if args_obj is not None else None
+            if fc is not None:
+                final_cap = fc
+                break
     if final_cap is not None and float(final_cap) > 0.0:
         cap = float(final_cap)
         logits = mx.tanh(logits / cap) * cap
@@ -2397,6 +2512,7 @@ __all__ = [
     "infer_gqa_dims",
     "is_standard_gqa_attention",
     "is_qwen3_5_gated_gqa_attention",
+    "is_muse_glimmer_gqa_attention",
     "is_supported_gqa_attention",
     "extract_layer_inv_freq",
     "prefill_gqa_layerwise_l4",

@@ -210,7 +210,7 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
         source_files=("horizonkv/attach.py", "palimpsest/mlx_x0/qwen4_hkv.py"),
         question=(
             "Across `horizonkv/attach.py` and `palimpsest/mlx_x0/qwen4_hkv.py`: what default "
-            "`refresh_interval` does `attach()` declare, what fallback `refresh_interval` does "
+            "`refresh_interval` does `attach()` use for Qwen4, what fallback `refresh_interval` does "
             "`load_qwen4_session()` use when the saved metadata omits `refresh_interval`, "
             "and what `cache.n_sboxes` threshold (`cache.n_sboxes > ?`) in "
             "`HorizonQwen4Attention._score_indexer_streaming` enables `_score_indexer_sbox`?"
@@ -220,7 +220,8 @@ CODING_QUESTIONS: tuple[CodingQuestion, ...] = (
             "and _score_indexer_streaming enables _score_indexer_sbox when cache.n_sboxes > 400."
         ),
         verbatim_anchors=(
-            ("horizonkv/attach.py", "refresh_interval: int = 16,"),
+            ("horizonkv/attach.py", "refresh_interval: Optional[int] = None,"),
+            ("horizonkv/attach.py", "eff_ri = 16 if refresh_interval is None else int(refresh_interval)"),
             ("horizonkv/attach.py", "return load_qwen4_session("),
             ("palimpsest/mlx_x0/qwen4_hkv.py", 'saved_ri = int(lm.get("refresh_interval", 32))'),
             ("palimpsest/mlx_x0/qwen4_hkv.py", "if cache.n_sboxes > 400 and S == 1:"),
