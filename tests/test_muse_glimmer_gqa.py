@@ -33,11 +33,12 @@ def _make_tiny_glimmer(Model, ModelArgs, *, n_q: int = 4, n_kv: int = 2, model_t
 
 
 def test_muse_glimmer_native_attach_prefill_decode_and_session_parity(tmp_path: Path) -> None:
+    mx, Model, ModelArgs = _require_muse_glimmer()
+
     import horizonkv
     from horizonkv.gqa_cache import HorizonGQACache
     from mlx_lm.models.cache import RotatingKVCache
 
-    mx, Model, ModelArgs = _require_muse_glimmer()
     mx.random.seed(11)
 
     model = _make_tiny_glimmer(Model, ModelArgs, n_q=4, n_kv=2, model_type="muse_glimmer_text")
@@ -106,10 +107,11 @@ def test_muse_glimmer_native_attach_prefill_decode_and_session_parity(tmp_path: 
 
 
 def test_high_gqa_auto_scales_l4_retrieval_defaults(tmp_path: Path) -> None:
+    mx, Model, ModelArgs = _require_muse_glimmer()
+
     import horizonkv
     from horizonkv.gqa_cache import HorizonGQACache
 
-    mx, Model, ModelArgs = _require_muse_glimmer()
     mx.random.seed(13)
 
     # 16:1 GQA (32Q : 2KV) like Muse-Glimmer-1.5-30B
