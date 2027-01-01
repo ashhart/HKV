@@ -377,6 +377,35 @@ def test_radix_lru_eviction_parent_refcount_pins_and_encryption(tmp_path: Path) 
         )
 
 
+def test_radix_evict_lru_checks_each_node_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import horizonkv.radix as radix_mod
+
+    fp = compute_model_fingerprint({"arch": "qwen4_moe", "case": "evict_scan"})
+    schema = {"num_layers": 4, "d_head": 128}
+    with RadixColdStore(tmp_path / "evict_scan", page_tokens=4, model_fingerprint=fp, layer_schema=schema) as store:
+        chains = [
+            store.put_chain(store.root_key, [([c, p, 0, 0], b"kv") for p in range(4)])
+            for c in range(8)
+        ]
+        # Newest chain first, so eviction order must follow last_access and not key or insert order
+        for age, chain in enumerate(reversed(chains)):
+            for k in chain:
+                store._dirty_touches[k] = 4e9 + age
+
+        checked: list[str] = []
+        orig = radix_mod._is_generation_pinned
+
+        def _counting(root: Path, name: str) -> bool:
+            checked.append(name)
+            return orig(root, name)
+
+        monkeypatch.setattr(radix_mod, "_is_generation_pinned", _counting)
+        evicted = store.evict_lru(max_disk_bytes=0)
+
+        assert evicted == [k for chain in reversed(chains) for k in reversed(chain)]
+        assert len(checked) == len(evicted) == 32
+
+
 def test_radix_cross_instance_pin_and_multi_root_isolation(tmp_path: Path) -> None:
     """Two separate RadixColdStore handles share one archive_root safely with cross-handle pins."""
     fp_a = compute_model_fingerprint({"arch": "qwen4_moe", "family": "A"})
