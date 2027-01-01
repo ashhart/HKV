@@ -1744,6 +1744,7 @@ def verify_all(repo_root: Path) -> list[str]:
     v5_tp = _load(reports, "phase12_v050_tier_pareto_receipt.json")
     v5_hf = _load(reports, "phase12_v050_hf_torch_mla_mps_e2e_receipt.json")
     v5_hf_rocm = _load(reports, "phase12_v050_hf_torch_mla_rocm_e2e_receipt.json")
+    v5_hf_rocm_gfx1151 = _load(reports, "phase12_v050_hf_torch_mla_rocm_gfx1151_e2e_receipt.json")
     stock_1m = _load(reports, "phase8_qwen4_35b_stock_1m_receipt.json")
     hkv_1m = _load(reports, "phase8_qwen4_35b_1m_receipt.json")
     v3 = _load(reports, "phase10_v030_1m_receipt.json")
@@ -1896,7 +1897,11 @@ def verify_all(repo_root: Path) -> list[str]:
         v5_tp["lazy_spill_verification"]["needle_recalled_post_spill"] is True,
         "v0.5.0 tier_pareto lazy_spill_verification.needle_recalled_post_spill is not True",
     )
-    for hf_label, hf_rec in (("MPS", v5_hf), ("ROCm", v5_hf_rocm)):
+    for hf_label, hf_rec in (
+        ("MPS", v5_hf),
+        ("ROCm", v5_hf_rocm),
+        ("ROCm gfx1151", v5_hf_rocm_gfx1151),
+    ):
         check(hf_rec.get("all_passed") is True, f"v0.5.0 HF {hf_label} E2E receipt all_passed is not True")
         for ck_name in (
             "check_1_short_context_parity",
@@ -1944,14 +1949,19 @@ def verify_all(repo_root: Path) -> list[str]:
             and hf_rec["check_4_vllm_connector_roundtrip"]["dc_box_needle_hits"] == "8/8",
             f"v0.5.0 HF {hf_label} E2E check_4 vLLM connector failed",
         )
-    rocm_hf_prov = v5_hf_rocm.get("provenance", {})
-    check(
-        rocm_hf_prov.get("device") == "cuda"
-        and bool(rocm_hf_prov.get("torch_hip"))
-        and bool(rocm_hf_prov.get("gpu_name"))
-        and bool(rocm_hf_prov.get("gpu_arch")),
-        "v0.5.0 HF ROCm E2E receipt missing GPU/HIP provenance (device='cuda', torch_hip, gpu_name, gpu_arch)",
-    )
+    for rocm_hf_label, rocm_hf_rec in (
+        ("ROCm", v5_hf_rocm),
+        ("ROCm gfx1151", v5_hf_rocm_gfx1151),
+    ):
+        rocm_hf_prov = rocm_hf_rec.get("provenance", {})
+        check(
+            rocm_hf_prov.get("device") == "cuda"
+            and bool(rocm_hf_prov.get("torch_hip"))
+            and bool(rocm_hf_prov.get("gpu_name"))
+            and bool(rocm_hf_prov.get("gpu_arch")),
+            f"v0.5.0 HF {rocm_hf_label} E2E receipt missing GPU/HIP provenance "
+            "(device='cuda', torch_hip, gpu_name, gpu_arch)",
+        )
 
     # v0.5.1 Qwen4-35B 32K Long-Gen Quality & SSD I/O receipt internal integrity checks
     import hashlib
