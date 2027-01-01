@@ -282,6 +282,33 @@ def test_kv_folding_exact_duplicate_identity_and_span_supersession_compaction(tm
         assert res.n_total_cold_blocks == 2
 
 
+def test_register_span_unknown_supersedes_leaves_registry_unchanged() -> None:
+    reg = SpanTombstoneRegistry()
+    reg.register_span("file:a.py@v1", 0, 16)
+    reg.register_span("file:a.py@v2", 16, 32, supersedes="file:a.py@v1")
+    positions = np.arange(64)
+    summary_before = reg.summary()
+    alive_before = reg.alive_mask_for_positions(positions)
+    assert summary_before["superseded_spans"] == 1
+    assert not alive_before[:16].any() and alive_before[16:].all()
+
+    # An unknown `supersedes` (including the new span's own id) must not register anything
+    for unknown in ("file:b.py@v1", "file:b.py@v2"):
+        with pytest.raises(KeyError, match="Unknown span_id"):
+            reg.register_span("file:b.py@v2", 32, 48, supersedes=unknown)
+        assert reg.summary() == summary_before
+        np.testing.assert_array_equal(reg.alive_mask_for_positions(positions), alive_before)
+
+    # The same span_id can be registered again, with a valid `supersedes`
+    reg.register_span("file:b.py@v2", 32, 48, supersedes="file:a.py@v2")
+    assert reg.summary() == {
+        "total_spans": 3,
+        "superseded_spans": 2,
+        "alive_spans": 1,
+        "tombstoned_tokens": 32,
+    }
+
+
 def test_live_gqa_cache_with_value_residual_matches_stock_closer_than_drop(tmp_path: Path) -> None:
     mx = pytest.importorskip("mlx.core")
     from horizonkv.gqa_cache import HorizonGQACache
