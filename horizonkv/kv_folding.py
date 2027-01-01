@@ -217,6 +217,8 @@ class SpanTombstoneRegistry:
             raise ValueError(f"Invalid span range [{start_pos}, {end_pos}) for {span_id!r}")
         if span_id in self._spans:
             raise ValueError(f"Span {span_id!r} is already registered.")
+        if supersedes is not None and supersedes not in self._spans:
+            raise KeyError(f"Unknown span_id: {supersedes!r}")
         sp = LogicalSpan(span_id=span_id, kind=kind, start_pos=int(start_pos), end_pos=int(end_pos))
         self._spans[span_id] = sp
         if supersedes is not None:
